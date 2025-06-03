@@ -1,3 +1,4 @@
+
 let overlayEl = null;
 
 function findPlayer() {
@@ -11,9 +12,13 @@ function mountOverlay(player) {
 }
 
 function observeCaptions(onText) {
+  // TODO: 네이티브 자막 영역(.ytp-caption-window-container 계열)을 MutationObserver로 감시
   throw new Error("unimplemented");
 }
 
 function render(text) {
+  // TODO: overlayEl.textContent에 text 반영. 빈 문자열이면 오버레이 숨김(display:none 토글).
   throw new Error("unimplemented");
 }
+
+// TODO: 진입점 와이어링 — findPlayer 폴링/대기 → mountOverlay → observeCaptions(rende
