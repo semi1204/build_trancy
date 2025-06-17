@@ -25,7 +25,7 @@ let state = {
   queue: [],      // 아직 Worker 로 못 보낸 카드
   flushing: false,
   asr: null,      // 전사 모드 세션 (자막 트랙 없는 영상)
-  gen: 0,         // start() 세대 번호. 같은 영상을 재시작해도 지난 세대 응답을 가려낸다
+  gen: 0,         // start() 세대 번호. 같은 영상을 재시작해도 지난 세대 응답을 가려낸다 (I6)
   abort: null,
   perf: { t0: 0, tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0, chunkMs: [] },
 };
@@ -155,10 +155,10 @@ async function requestTranslation(videoId, lang, segments, ctx = {}, signal = nu
   // TODO: 요청 1회의 타임아웃을 건다. 내부에 AbortController 를 만들고 전달받은
   for (let attempt = 0; ; attempt++) {
     try {
-      // TODO: fetch 옵션에 signal 을 넘긴다.
       const res = await fetch(`${cfg.endpoint}/api/subtitle`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal,
         body: JSON.stringify({
           videoId,
           lang,
@@ -176,6 +176,7 @@ async function requestTranslation(videoId, lang, segments, ctx = {}, signal = nu
       if (!Array.isArray(lines) || !lines.length) throw new Error("빈 응답");
       return lines;
     } catch (e) {
+      if (signal?.aborted) throw e;        // 세션 종료 — 재시도하지 않는다 (I7)
       if (attempt >= 1) throw e;           // 1회 재시도 후 포기
       await new Promise((r) => setTimeout(r, 1200));
     }
@@ -476,13 +477,18 @@ function positionOverlay() {
 
 
 function seedRawLines(segments) {
-  // TODO: segments 를 { start, end, orig: text, trans: "", raw: true } 로 옮겨
-  throw new Error("not implemented");
+  state.lines = segments.map((s) => ({
+    start: s.start, end: s.end, orig: s.text, trans: "", raw: true,
+  }));
+  state.idx = -2;                 // 다음 render 가 다시 계산하게
+  state.perf.tFirstPaint = performance.now() - state.perf.t0;
+  if (!state.rafId) loop();       // 여기서부터 I1 이 성립한다
 }
 
 function mergeTranslated(lines, t0, t1) {
-  // TODO: state.lines 에서 [t0, t1) 에 걸치는 raw 줄을 전부 제거하고 lines 를 넣은 뒤
-  throw new Error("not implemented");
+  const kept = state.lines.filter((l) => !(l.raw && l.start >= t0 && l.start < t1));
+  state.lines = kept.concat(lines).sort((a, b) => a.start - b.start);   // I2
+  state.idx = -2;
 }
 
 function findLine(t) {
@@ -556,16 +562,17 @@ async function start() {
   stop({ keepBox: true });
   state.videoId = videoId;
   state.active = true;
-  // TODO: state.gen 을 1 올리고 그 값을 지역변수(myGen)로 잡는다. 아래 모든 응답을
-  // TODO: state.abort = new AbortController() — 이 세대의 모든 fetch 에 물릴 신호.
-  // TODO: state.perf 를 초기화하고 perf.t0 = performance.now() 기록 (계측 1단계).
+  const myGen = ++state.gen;                  // I6
+  state.abort = new AbortController();
+  const sig = state.abort.signal;             // I8: 지역 캡처 (stop() 이 state.abort 를 비운다)
+  state.perf = { t0: performance.now(), tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0, chunkMs: [] };
   syncBar();
 
   try {
     showStatus("자막 트랙 확인 중", true);
     // TODO: readPlayerResponseFromDOM() 을 먼저 시도하고 null 일 때만
     const player = await fetchPlayerResponse(videoId);
-    // TODO: perf.tPlayer 기록 (계측 1단계).
+    state.perf.tPlayer = performance.now() - state.perf.t0;
     state.title = player?.videoDetails?.title || document.title;
 
     if (player?.videoDetails?.isLive) { startAsr(); return; }
@@ -582,15 +589,15 @@ async function start() {
     }
     if (!segments.length) { startAsr(); return; }
 
-    // TODO: perf.tSegs 기록 (계측 1단계).
-    // TODO: seedRawLines(segments) 호출 — 원문을 raw 줄로 즉시 깔고 렌더를 시작한다.
+    state.perf.tSegs = performance.now() - state.perf.t0;
+    seedRawLines(segments);        // I1: 이 시점부터 화면은 비지 않는다
 
     const TRANSLATE_CHUNK = 48;
     const CTX_N = 8;
     const chunks = [];
     for (let i = 0; i < segments.length; i += TRANSLATE_CHUNK) {
-      // TODO: t0/t1 도 함께 넣는다 — t0 = 첫 seg 의 start, t1 = 마지막 seg 의 end.
-      chunks.push({ i0: i, segs: segments.slice(i, i + TRANSLATE_CHUNK) });
+      const segs = segments.slice(i, i + TRANSLATE_CHUNK);
+      chunks.push({ i0: i, segs, t0: segs[0].start, t1: segs[segs.length - 1].end });
     }
     const pending = new Set(chunks);
     const nextChunk = () => {
@@ -606,48 +613,45 @@ async function start() {
       return best;
     };
 
-    // TODO: 이 showStatus 를 제거한다. seedRawLines 이후에는 원문 자막이 이미 떠
-    showStatus(`번역 중 (${segments.length}줄)`, true);
-    // TODO: 실패 청크를 1회 한정으로 pending 에 되돌리기 위한 재시도 기록
     let done = 0, failed = 0;
+    const retried = new Set();     // 청크당 재큐 1회 한정 (I5)
     const runner = async () => {
       for (;;) {
-        // TODO: 이 가드를 state.gen !== myGen 검사로 바꾼다. videoId 비교는
-        if (state.videoId !== videoId || !state.active) return;
+        if (state.gen !== myGen || !state.active) return;   // I6
         const c = nextChunk();
         if (!c) return;
         pending.delete(c);
+        const tReq = performance.now();
         try {
-          // TODO: 요청 직전/직후 performance.now() 를 재서 perf.chunkMs 에 넣는다 (계측 1단계).
-          // TODO: 5번째 인자로 state.abort.signal 을 넘긴다.
           const lines = await requestTranslation(videoId, track.languageCode, c.segs, {
             before: segments.slice(Math.max(0, c.i0 - CTX_N), c.i0).map((s) => s.text),
             after: segments.slice(c.i0 + c.segs.length, c.i0 + c.segs.length + CTX_N).map((s) => s.text),
-          });
-          // TODO: 이 가드도 state.gen !== myGen 로 (불변식 4).
-          if (state.videoId !== videoId || !state.active) return;
-          // TODO: concat+sort 를 mergeTranslated(lines, c.t0, c.t1) 로 교체한다.
-          state.lines = state.lines.concat(lines).sort((a, b) => a.start - b.start);
-          state.idx = -2;
-          // TODO: 이 loop() 시동을 삭제한다 — seedRawLines 가 이미 렌더를 돌리고 있다.
-          if (!state.rafId) loop();      // 첫 청크 도착 즉시 표시 시작
-          // TODO: 첫 번역 도착이면 perf.tFirstTrans 기록 (계측 1단계).
+          }, sig);
+          if (state.gen !== myGen || !state.active) return;   // I6
+          state.perf.chunkMs.push(Math.round(performance.now() - tReq));
+          mergeTranslated(lines, c.t0, c.t1);                 // I2·I3·I4
+          if (!state.perf.tFirstTrans) state.perf.tFirstTrans = performance.now() - state.perf.t0;
           log(`번역 ${++done}/${chunks.length} 청크 (${state.lines.length}줄)`);
         } catch (e) {
-          // TODO: abort 로 인한 실패는 실패로 세지 말고 조용히 return 한다.
-          // TODO: 아직 재시도한 적 없는 청크면 pending 에 다시 넣는다 (1회 한정).
+          if (sig.aborted || state.gen !== myGen) return;     // 세션 종료는 실패가 아니다
+          if (!retried.has(c)) { retried.add(c); pending.add(c); continue; }
           failed++;
           log(`번역 청크 실패 (${failed}번째)`, e.message);
         }
       }
     };
-    await Promise.all([runner(), runner()]);   // 2개 동시 — 따라잡기 빠르게
-    // TODO: 이 가드도 state.gen !== myGen 로 (불변식 4).
-    if (state.videoId !== videoId || !state.active) return;
-    // TODO: seedRawLines 이후 state.lines 는 절대 비지 않으므로 이 throw 는 도달
-    if (!state.lines.length) throw new Error("번역 실패");
+    const RUNNERS = 8;
+    await Promise.all(Array.from({ length: RUNNERS }, runner));
+    if (state.gen !== myGen || !state.active) return;   // I6
+    if (!done) throw new Error("번역 실패");             // lines 는 raw 로 항상 차 있다 (I1)
     if (failed) toast(`번역 ${failed}개 청크 실패`);
-    log(`준비 완료: ${state.lines.length}줄`);
+    const p = state.perf;
+    log(`준비 완료: ${state.lines.length}줄`, {
+      tPlayer: Math.round(p.tPlayer), tSegs: Math.round(p.tSegs),
+      tFirstPaint: Math.round(p.tFirstPaint), tFirstTrans: Math.round(p.tFirstTrans),
+      chunkMedian: p.chunkMs.slice().sort((a, b) => a - b)[p.chunkMs.length >> 1],
+      tAllDone: Math.round(performance.now() - p.t0), chunks: chunks.length, failed,
+    });
   } catch (e) {
     console.error("[YT Dual]", e);
     showStatus(`오류: ${e.message}`);
@@ -659,9 +663,9 @@ async function start() {
 function stop({ keepBox = false } = {}) {
   stopAsr();
   if (state.rafId) cancelAnimationFrame(state.rafId);
-  // TODO: state.abort?.abort() 로 진행 중인 요청을 실제로 끊고 state.abort = null.
-  // TODO: state.gen 을 올려 이 세대의 남은 응답을 무효화한다 (불변식 4).
-  Object.assign(state, { rafId: null, lines: [], idx: -1, loop: false, active: false });
+  state.abort?.abort();   // I7: 진행 중인 요청을 실제로 끊는다
+  state.gen++;            // I6: 이 세대의 남은 응답을 무효화
+  Object.assign(state, { rafId: null, lines: [], idx: -1, loop: false, active: false, abort: null });
   syncBar();
   if (!keepBox) $("#ytdual-box")?.remove();
 }

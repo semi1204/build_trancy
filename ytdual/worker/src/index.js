@@ -1,10 +1,8 @@
 
 const LLM_MODEL = "gpt-4o-mini";
 const DEFAULT_LLM_URL = "https://api.openai.com/v1/chat/completions";
-// TODO: REASONING 을 "none"(또는 최소값)으로 낮춘다. 추론 모델의 사고 토큰이 응답
 const REASONING = "low";     // 번역은 추론이 거의 필요 없음. none 도 가능
 const LLM_TIMEOUT_MS = 90000;  // LLM 호출 1회의 상한. 멈춘 업스트림이 슬롯을 영구 점유하지 못하게 한다
-// TODO: BATCH/CONCURRENCY 가 현재 죽은 코드임을 주석으로 명시한다. 확장이 48줄씩
 const BATCH = 200;           // 컨텍스트 1.05M 이라 넉넉히. 문맥이 클수록 번역 품질↑
 const CONCURRENCY = 3;
 const MAX_SEGMENTS = 8000;
@@ -141,8 +139,7 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = []) {
   };
 }
 
-// TODO: 70 은 1차 프롬프트가 요구하는 "5~12 단어"(영어로 대략 60~75자)와 충돌해서
-const MAX_LINE_CHARS = 70;
+const MAX_LINE_CHARS = 85;
 
 function clausePieces(s) {
   return s
@@ -261,12 +258,7 @@ async function enforceShortLines(env, lines) {
     t: lines[i].trans,
     k: Math.min(6, Math.ceil(lines[i].orig.length / 55)),
   }));
-  // TODO: 이 LLM 2차 패스를 크리티컬 패스에서 제거하고 splitLine() 기계 분할만 쓴다.
-  const results = [];
-  for (let i = 0; i < items.length; i += 30) {
-    const part = env.OPENAI_API_KEY ? await llmSplitLines(env, items.slice(i, i + 30)) : null;
-    results.push(...(part || items.slice(i, i + 30).map(() => null)));
-  }
+  const results = items.map(() => null);
 
   const out = [];
   lines.forEach((l, i) => {
@@ -339,8 +331,7 @@ async function handleSubtitle(request, env, ctx) {
   const fingerprint = await sha1(
     [...ctxB, "\u0002", ...segments.map((s) => s.text), "\u0002", ...ctxA].join("\u0001")
   );
-  // TODO: 캐시 키를 v5 → v6 으로 올린다. MAX_LINE_CHARS 조정과 2차 분할 제거로
-  const key = `sub:v5:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;  // v5: 문맥 연결 번역
+  const key = `sub:v6:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;  // v6: 기계 분할, 85자 (W2)
 
   const hit = env.SUBS && (await env.SUBS.get(key, "json"));
   if (hit) return json({ lines: hit, cached: true });
