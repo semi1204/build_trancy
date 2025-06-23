@@ -12,6 +12,7 @@ const DEFAULTS = {
   uid: "",
 };
 
+
 let cfg = { ...DEFAULTS };
 let state = {
   videoId: null,
@@ -24,6 +25,9 @@ let state = {
   queue: [],      // 아직 Worker 로 못 보낸 카드
   flushing: false,
   asr: null,      // 전사 모드 세션 (자막 트랙 없는 영상)
+  gen: 0,         // start() 세대 번호. 같은 영상을 재시작해도 지난 세대 응답을 가려낸다 (I6)
+  abort: null,
+  perf: { t0: 0, tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0, chunkMs: [] },
 };
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -54,6 +58,10 @@ function sliceBalancedJSON(src, openIdx) {
     else if (c === "}" && --depth === 0) return src.slice(openIdx, i + 1);
   }
   return null;
+}
+
+function readPlayerResponseFromDOM() {
+  throw new Error("not implemented");
 }
 
 async function fetchPlayerResponse(videoId) {
@@ -143,12 +151,14 @@ async function scrapeTranscriptPanel() {
   return segments;
 }
 
-async function requestTranslation(videoId, lang, segments, ctx = {}) {
+async function requestTranslation(videoId, lang, segments, ctx = {}, signal = null) {
+  // TODO: 요청 1회의 타임아웃을 건다. 내부에 AbortController 를 만들고 전달받은
   for (let attempt = 0; ; attempt++) {
     try {
       const res = await fetch(`${cfg.endpoint}/api/subtitle`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal,
         body: JSON.stringify({
           videoId,
           lang,
@@ -166,6 +176,7 @@ async function requestTranslation(videoId, lang, segments, ctx = {}) {
       if (!Array.isArray(lines) || !lines.length) throw new Error("빈 응답");
       return lines;
     } catch (e) {
+      if (signal?.aborted) throw e;        // 세션 종료 — 재시도하지 않는다 (I7)
       if (attempt >= 1) throw e;           // 1회 재시도 후 포기
       await new Promise((r) => setTimeout(r, 1200));
     }
@@ -455,10 +466,29 @@ function positionOverlay() {
   if (!video || !box) return;
   const r = video.getBoundingClientRect();
   if (!r.width) return;
+  const player = document.getElementById("movie_player");
+  const controlsVisible = player && !player.classList.contains("ytp-autohide");
+  const lift = controlsVisible ? 72 : 14;
   box.style.left = `${r.left}px`;
   box.style.width = `${r.width}px`;
-  box.style.top = `${r.top + r.height - Math.max(90, r.height * 0.2)}px`;
+  box.style.top = `${r.top + r.height - lift - box.offsetHeight}px`;
   box.style.fontSize = `${cfg.fontSize}px`;
+}
+
+
+function seedRawLines(segments) {
+  state.lines = segments.map((s) => ({
+    start: s.start, end: s.end, orig: s.text, trans: "", raw: true,
+  }));
+  state.idx = -2;                 // 다음 render 가 다시 계산하게
+  state.perf.tFirstPaint = performance.now() - state.perf.t0;
+  if (!state.rafId) loop();       // 여기서부터 I1 이 성립한다
+}
+
+function mergeTranslated(lines, t0, t1) {
+  const kept = state.lines.filter((l) => !(l.raw && l.start >= t0 && l.start < t1));
+  state.lines = kept.concat(lines).sort((a, b) => a.start - b.start);   // I2
+  state.idx = -2;
 }
 
 function findLine(t) {
@@ -532,10 +562,17 @@ async function start() {
   stop({ keepBox: true });
   state.videoId = videoId;
   state.active = true;
+  const myGen = ++state.gen;                  // I6
+  state.abort = new AbortController();
+  const sig = state.abort.signal;             // I8: 지역 캡처 (stop() 이 state.abort 를 비운다)
+  state.perf = { t0: performance.now(), tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0, chunkMs: [] };
+  syncBar();
 
   try {
     showStatus("자막 트랙 확인 중", true);
+    // TODO: readPlayerResponseFromDOM() 을 먼저 시도하고 null 일 때만
     const player = await fetchPlayerResponse(videoId);
+    state.perf.tPlayer = performance.now() - state.perf.t0;
     state.title = player?.videoDetails?.title || document.title;
 
     if (player?.videoDetails?.isLive) { startAsr(); return; }
@@ -552,53 +589,84 @@ async function start() {
     }
     if (!segments.length) { startAsr(); return; }
 
+    state.perf.tSegs = performance.now() - state.perf.t0;
+    seedRawLines(segments);        // I1: 이 시점부터 화면은 비지 않는다
+
     const TRANSLATE_CHUNK = 48;
     const CTX_N = 8;
     const chunks = [];
     for (let i = 0; i < segments.length; i += TRANSLATE_CHUNK) {
-      chunks.push({ i0: i, segs: segments.slice(i, i + TRANSLATE_CHUNK) });
+      const segs = segments.slice(i, i + TRANSLATE_CHUNK);
+      chunks.push({ i0: i, segs, t0: segs[0].start, t1: segs[segs.length - 1].end });
     }
-    const now = $("video")?.currentTime || 0;
-    const score = (c) => {
-      const s = c.segs[0].start, e = c.segs[c.segs.length - 1].end;
-      if (now >= s - 5 && now <= e) return -1;          // 지금 재생 중인 청크 최우선
-      return s >= now ? s - now : 1e6 + (now - s);      // 앞쪽 순서대로, 지나간 쪽은 마지막에
-    };
-    const order = [...chunks].sort((a, b) => score(a) - score(b));
-
-    showStatus(`번역 중 (${segments.length}줄)`, true);
-    for (let k = 0; k < order.length; k++) {
-      const c = order[k];
-      let lines;
-      try {
-        lines = await requestTranslation(videoId, track.languageCode, c.segs, {
-          before: segments.slice(Math.max(0, c.i0 - CTX_N), c.i0).map((s) => s.text),
-          after: segments.slice(c.i0 + c.segs.length, c.i0 + c.segs.length + CTX_N).map((s) => s.text),
-        });
-      } catch (e) {
-        log(`번역 청크 ${k + 1}/${order.length} 실패`, e.message);
-        if (!state.lines.length) throw e;
-        toast(`번역 일부 실패`);
-        break;
+    const pending = new Set(chunks);
+    const nextChunk = () => {
+      const t = $("video")?.currentTime || 0;
+      let best = null, bestScore = Infinity;
+      for (const c of pending) {
+        const s0 = c.segs[0].start, e0 = c.segs[c.segs.length - 1].end;
+        const sc = t >= s0 - 5 && t <= e0 ? -1        // 지금 재생 중인 청크 최우선
+          : s0 >= t ? s0 - t                          // 앞쪽은 가까운 순서
+          : 1e6 + (t - s0);                           // 지나간 쪽은 맨 뒤
+        if (sc < bestScore) { bestScore = sc; best = c; }
       }
-      if (state.videoId !== videoId || !state.active) return;   // 도중에 이동/중지됨
-      state.lines = state.lines.concat(lines).sort((a, b) => a.start - b.start);
-      state.idx = -2;
-      if (!state.rafId) loop();          // 첫 청크 도착 즉시 표시 시작
-      log(`번역 ${k + 1}/${order.length} 청크 (${state.lines.length}줄)`);
-    }
-    log(`준비 완료: ${state.lines.length}줄`);
+      return best;
+    };
+
+    let done = 0, failed = 0;
+    const retried = new Set();     // 청크당 재큐 1회 한정 (I5)
+    const runner = async () => {
+      for (;;) {
+        if (state.gen !== myGen || !state.active) return;   // I6
+        const c = nextChunk();
+        if (!c) return;
+        pending.delete(c);
+        const tReq = performance.now();
+        try {
+          const lines = await requestTranslation(videoId, track.languageCode, c.segs, {
+            before: segments.slice(Math.max(0, c.i0 - CTX_N), c.i0).map((s) => s.text),
+            after: segments.slice(c.i0 + c.segs.length, c.i0 + c.segs.length + CTX_N).map((s) => s.text),
+          }, sig);
+          if (state.gen !== myGen || !state.active) return;   // I6
+          state.perf.chunkMs.push(Math.round(performance.now() - tReq));
+          mergeTranslated(lines, c.t0, c.t1);                 // I2·I3·I4
+          if (!state.perf.tFirstTrans) state.perf.tFirstTrans = performance.now() - state.perf.t0;
+          log(`번역 ${++done}/${chunks.length} 청크 (${state.lines.length}줄)`);
+        } catch (e) {
+          if (sig.aborted || state.gen !== myGen) return;     // 세션 종료는 실패가 아니다
+          if (!retried.has(c)) { retried.add(c); pending.add(c); continue; }
+          failed++;
+          log(`번역 청크 실패 (${failed}번째)`, e.message);
+        }
+      }
+    };
+    const RUNNERS = 8;
+    await Promise.all(Array.from({ length: RUNNERS }, runner));
+    if (state.gen !== myGen || !state.active) return;   // I6
+    if (!done) throw new Error("번역 실패");             // lines 는 raw 로 항상 차 있다 (I1)
+    if (failed) toast(`번역 ${failed}개 청크 실패`);
+    const p = state.perf;
+    log(`준비 완료: ${state.lines.length}줄`, {
+      tPlayer: Math.round(p.tPlayer), tSegs: Math.round(p.tSegs),
+      tFirstPaint: Math.round(p.tFirstPaint), tFirstTrans: Math.round(p.tFirstTrans),
+      chunkMedian: p.chunkMs.slice().sort((a, b) => a - b)[p.chunkMs.length >> 1],
+      tAllDone: Math.round(performance.now() - p.t0), chunks: chunks.length, failed,
+    });
   } catch (e) {
     console.error("[YT Dual]", e);
     showStatus(`오류: ${e.message}`);
     state.active = false;
+    syncBar();
   }
 }
 
 function stop({ keepBox = false } = {}) {
   stopAsr();
   if (state.rafId) cancelAnimationFrame(state.rafId);
-  Object.assign(state, { rafId: null, lines: [], idx: -1, loop: false, active: false });
+  state.abort?.abort();   // I7: 진행 중인 요청을 실제로 끊는다
+  state.gen++;            // I6: 이 세대의 남은 응답을 무효화
+  Object.assign(state, { rafId: null, lines: [], idx: -1, loop: false, active: false, abort: null });
+  syncBar();
   if (!keepBox) $("#ytdual-box")?.remove();
 }
 
@@ -609,8 +677,15 @@ document.addEventListener("keydown", (e) => {
   if (el?.tagName === "INPUT" || el?.tagName === "TEXTAREA" || el?.isContentEditable) return;
 
   if (e.code === "Escape" && popEl) { e.preventDefault(); closeWordPop(); return; }
-  if (e.altKey && e.code === "KeyT") { e.preventDefault(); toggle(); return; }
+  if (e.altKey && e.code === "KeyY") { e.preventDefault(); toggle(); return; }
+  if (e.altKey && e.code === "KeyA") {
+    e.preventDefault();
+    cfg.showTranslation = !cfg.showTranslation;
+    state.idx = -2;
+    return;
+  }
   if (!state.active) return;
+  if (!e.ctrlKey || e.metaKey || e.altKey) return;
 
   const video = $("video");
   switch (e.code) {
@@ -620,10 +695,6 @@ document.addEventListener("keydown", (e) => {
       break;
     case "KeyS":                       // 현재 문장 통째로 저장
       if (state.idx >= 0) saveCard(state.lines[state.idx].orig.split(/\s+/)[0] || "—");
-      break;
-    case "KeyZ":
-      cfg.showTranslation = !cfg.showTranslation;
-      state.idx = -2;
       break;
     case "Equal":
       cfg.fontSize = Math.min(48, cfg.fontSize + 2);
@@ -647,12 +718,22 @@ document.addEventListener("keydown", (e) => {
 });
 
 function addButton() {
-  if ($("#ytdual-btn")) return;
-  const b = document.createElement("button");
-  b.id = "ytdual-btn";
-  b.textContent = "자막";
-  b.addEventListener("click", toggle);
-  document.body.appendChild(b);
+  if ($("#ytdual-bar")) return;
+  const bar = document.createElement("div");
+  bar.id = "ytdual-bar";
+  bar.innerHTML = `
+    <button id="ytdual-btn-toggle" title="이중 자막 켜기/끄기 (Alt+Y)">자막</button>
+    <button id="ytdual-btn-opts" title="설정">⚙</button>`;
+  bar.querySelector("#ytdual-btn-toggle").addEventListener("click", toggle);
+  bar.querySelector("#ytdual-btn-opts").addEventListener("click", () => {
+    browser.runtime.sendMessage({ type: "ytdual-open-options" });
+  });
+  document.body.appendChild(bar);
+  syncBar();
+}
+
+function syncBar() {
+  $("#ytdual-btn-toggle")?.classList.toggle("on", state.active);
 }
 
 let lastId = null;

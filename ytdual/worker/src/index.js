@@ -2,6 +2,7 @@
 const LLM_MODEL = "gpt-4o-mini";
 const DEFAULT_LLM_URL = "https://api.openai.com/v1/chat/completions";
 const REASONING = "low";     // 번역은 추론이 거의 필요 없음. none 도 가능
+const LLM_TIMEOUT_MS = 90000;  // LLM 호출 1회의 상한. 멈춘 업스트림이 슬롯을 영구 점유하지 못하게 한다
 const BATCH = 200;           // 컨텍스트 1.05M 이라 넉넉히. 문맥이 클수록 번역 품질↑
 const CONCURRENCY = 3;
 const MAX_SEGMENTS = 8000;
@@ -65,6 +66,7 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = []) {
     batch.map((s, i) => `${i}: ${s.text}`).join("\n") +
     (ctxA.length ? "\n" + ctxA.map((t) => `CTX+: ${t}`).join("\n") : "");
 
+  // TODO: 아래 fetch 에 AbortController + LLM_TIMEOUT_MS 를 건다. 지금은 타임아웃이
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const res = await fetch(env.LLM_URL || DEFAULT_LLM_URL, {
@@ -137,7 +139,7 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = []) {
   };
 }
 
-const MAX_LINE_CHARS = 70;
+const MAX_LINE_CHARS = 85;
 
 function clausePieces(s) {
   return s
@@ -215,6 +217,7 @@ number of parts so each part translates its corresponding original part.
 Output ONLY: {"items":[{"parts":[{"o":"...","t":"..."}]}]} — items in input order.
 No markdown fences, no commentary.`;
 
+// TODO: enforceShortLines 에서 이 함수 호출을 걷어내면 llmSplitLines 와 SPLIT_SYSTEM
 async function llmSplitLines(env, items) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -255,11 +258,7 @@ async function enforceShortLines(env, lines) {
     t: lines[i].trans,
     k: Math.min(6, Math.ceil(lines[i].orig.length / 55)),
   }));
-  const results = [];
-  for (let i = 0; i < items.length; i += 30) {
-    const part = env.OPENAI_API_KEY ? await llmSplitLines(env, items.slice(i, i + 30)) : null;
-    results.push(...(part || items.slice(i, i + 30).map(() => null)));
-  }
+  const results = items.map(() => null);
 
   const out = [];
   lines.forEach((l, i) => {
@@ -332,7 +331,7 @@ async function handleSubtitle(request, env, ctx) {
   const fingerprint = await sha1(
     [...ctxB, "\u0002", ...segments.map((s) => s.text), "\u0002", ...ctxA].join("\u0001")
   );
-  const key = `sub:v5:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;  // v5: 문맥 연결 번역
+  const key = `sub:v6:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;  // v6: 기계 분할, 85자 (W2)
 
   const hit = env.SUBS && (await env.SUBS.get(key, "json"));
   if (hit) return json({ lines: hit, cached: true });
@@ -456,10 +455,16 @@ async function handleWord(request, env, ctx) {
   return json({ error: "사전 실패" }, 502);
 }
 
-const PAGE_SYSTEM = (target) => `Translate each numbered text into ${target} for a reader skimming a web page.
-- Keep the tone and register of the source.
+const PAGE_SYSTEM = (target) => `Translate each numbered text into ${target}, as a professional translator would for a published ${target} edition of this web page.
+- Translate meaning, not words: rephrase into what a native ${target} writer
+  would naturally say. Never leave stiff, word-for-word phrasing.
+- Keep the register consistent: documentation in plain declarative style,
+  casual writing in a casual voice.
 - Keep proper nouns, code, commands, and technical identifiers untranslated.
 - If a text is already in ${target}, return it unchanged.
+- Texts may contain inline markers like <t0>…</t0> (links, bold, code spans).
+  Keep each marker pair, with the SAME number, around the corresponding
+  translated words. Never drop, add, nest, or renumber markers.
 Output ONLY: {"t":["...","..."]} — one translation per input, same order, same count.
 No markdown fences, no commentary.`;
 
@@ -472,7 +477,7 @@ async function handlePage(request, env, ctx) {
   const clean = texts.map((t) => String(t).slice(0, 2000));
 
   const fp = await sha1(clean.join("") + "" + target);
-  const key = `page:v1:${fp.slice(0, 16)}`;
+  const key = `page:v2:${fp.slice(0, 16)}`;
   const hit = env.SUBS && (await env.SUBS.get(key, "json"));
   if (hit) return json({ t: hit, cached: true });
   if (!env.OPENAI_API_KEY) return json({ error: "OPENAI_API_KEY 미설정" }, 500);
@@ -488,7 +493,7 @@ async function handlePage(request, env, ctx) {
         },
         body: JSON.stringify({
           model: LLM_MODEL,
-          reasoning: { effort: REASONING },
+          reasoning: { effort: "medium" },   // 페이지 번역은 실시간성이 덜해 품질 우선
           response_format: { type: "json_object" },
           messages: [
             { role: "system", content: PAGE_SYSTEM(target) },
