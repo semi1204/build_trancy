@@ -1,4 +1,5 @@
 
+
 const LLM_MODEL = "gpt-4o-mini";
 const DEFAULT_LLM_URL = "https://api.openai.com/v1/chat/completions";
 const REASONING = "low";     // 번역은 추론이 거의 필요 없음. none 도 가능
@@ -92,6 +93,7 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = []) {
       }
       if (!res.ok) throw new Error(`llm ${res.status}`);
 
+      // TODO: data.usage 를 여기서 붙잡아 아래 두 return 으로 실어 보낸다.
       const data = await res.json();
       const parsed = JSON.parse(data.choices[0].message.content);
       const out = [];
@@ -126,6 +128,7 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = []) {
         }
         i = j + 1;
       }
+      // TODO: 성공 경로. 위에서 붙잡은 usage 를 함께 반환한다.
       if (out.length) return { lines: out.map(({ s, e, ...rest }) => rest) };
     } catch {
       if (attempt === 2) break;
@@ -133,6 +136,7 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = []) {
     }
   }
 
+  // TODO: 실패 경로에도 usage 를 싣는다. 3회 시도 중 일부가 응답은 했지만
   return {
     lines: batch.map((s) => ({ start: s.start, end: s.end, orig: s.text, trans: "" })),
     degraded: true,
@@ -301,6 +305,7 @@ async function translateAll(env, segments, target, ctxB = [], ctxA = []) {
         my === 0 ? ctxB : [],
         my === batches.length - 1 ? ctxA : []
       );
+      // TODO: r.usage 를 누산한다. 배치가 여럿일 때 합이 "이 요청이 쓴 토큰"이다.
       if (r.degraded) degraded++;
       results[my] = r.lines;
     }
@@ -310,6 +315,7 @@ async function translateAll(env, segments, target, ctxB = [], ctxA = []) {
     Array.from({ length: Math.min(CONCURRENCY, batches.length) }, runner)
   );
 
+  // TODO: 누산한 usage 를 반환에 포함한다.
   return { lines: results.flat().sort((a, b) => a.start - b.start), degraded };
 }
 
@@ -331,6 +337,7 @@ async function handleSubtitle(request, env, ctx) {
   const fingerprint = await sha1(
     [...ctxB, "\u0002", ...segments.map((s) => s.text), "\u0002", ...ctxA].join("\u0001")
   );
+  // TODO: 조건부 v7 승격. 청크 크기 변경만으로는 올릴 필요가 없다 — 조각 묶음이
   const key = `sub:v6:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;  // v6: 기계 분할, 85자 (W2)
 
   const hit = env.SUBS && (await env.SUBS.get(key, "json"));
@@ -346,12 +353,14 @@ async function handleSubtitle(request, env, ctx) {
       text: s.text.trim().slice(0, 400),
     }));
 
+  // TODO: translateAll 결과에서 usage 도 함께 받는다.
   let { lines, degraded } = await translateAll(env, clean, target, ctxB, ctxA);
   lines = await enforceShortLines(env, lines);   // 캐시에도 분할된 형태로 저장된다
   if (!lines.length) return json({ error: "번역 실패" }, 502);
 
   if (env.SUBS && !degraded) ctx.waitUntil(env.SUBS.put(key, JSON.stringify(lines)));
 
+  // TODO: 응답에 usage 를 싣는다. 위 캐시 히트 return 에는 싣지 않는다 —
   return json({ lines, cached: false, degraded: degraded > 0 });
 }
 

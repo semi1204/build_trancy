@@ -27,7 +27,10 @@ let state = {
   asr: null,      // 전사 모드 세션 (자막 트랙 없는 영상)
   gen: 0,         // start() 세대 번호. 같은 영상을 재시작해도 지난 세대 응답을 가려낸다 (I6)
   abort: null,
-  perf: { t0: 0, tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0, chunkMs: [] },
+  perf: {
+    t0: 0, tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0,
+    chunkMs: [], segsPerChunk: 0, tokens: [],
+  },
 };
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -172,6 +175,7 @@ async function requestTranslation(videoId, lang, segments, ctx = {}, signal = nu
         const detail = await res.text().catch(() => "");
         throw new Error(`서버 ${res.status} ${detail.slice(0, 120)}`);
       }
+      // TODO: 응답에서 usage 도 꺼내 { lines, usage } 로 반환한다. 반환 형태가
       const { lines } = await res.json();
       if (!Array.isArray(lines) || !lines.length) throw new Error("빈 응답");
       return lines;
@@ -623,6 +627,7 @@ async function start() {
         pending.delete(c);
         const tReq = performance.now();
         try {
+          // TODO: { lines, usage } 로 구조분해하고, chunkMs.push 바로 옆에서
           const lines = await requestTranslation(videoId, track.languageCode, c.segs, {
             before: segments.slice(Math.max(0, c.i0 - CTX_N), c.i0).map((s) => s.text),
             after: segments.slice(c.i0 + c.segs.length, c.i0 + c.segs.length + CTX_N).map((s) => s.text),
@@ -640,6 +645,7 @@ async function start() {
         }
       }
     };
+    // TODO: 청크 크기를 줄이면 청크 개수가 그만큼 늘어 8 이 처음으로 실제
     const RUNNERS = 8;
     await Promise.all(Array.from({ length: RUNNERS }, runner));
     if (state.gen !== myGen || !state.active) return;   // I6
@@ -650,6 +656,7 @@ async function start() {
       tPlayer: Math.round(p.tPlayer), tSegs: Math.round(p.tSegs),
       tFirstPaint: Math.round(p.tFirstPaint), tFirstTrans: Math.round(p.tFirstTrans),
       chunkMedian: p.chunkMs.slice().sort((a, b) => a - b)[p.chunkMs.length >> 1],
+      // TODO: segsPerChunk 와 토큰 통계(중앙값, reasoning 비중)를 함께 찍는다.
       tAllDone: Math.round(performance.now() - p.t0), chunks: chunks.length, failed,
     });
   } catch (e) {
