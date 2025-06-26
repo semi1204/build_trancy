@@ -30,6 +30,7 @@ let state = {
   perf: {
     t0: 0, tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0,
     chunkMs: [], segsPerChunk: 0, tokens: [],
+    tierCounts: { fast: 0, full: 0 },
   },
 };
 
@@ -154,7 +155,7 @@ async function scrapeTranscriptPanel() {
   return segments;
 }
 
-async function requestTranslation(videoId, lang, segments, ctx = {}, signal = null) {
+async function requestTranslation(videoId, lang, segments, ctx = {}, signal = null, mode = "full") {
   // TODO: 요청 1회의 타임아웃을 건다. 내부에 AbortController 를 만들고 전달받은
   for (let attempt = 0; ; attempt++) {
     try {
@@ -481,6 +482,7 @@ function positionOverlay() {
 
 
 function seedRawLines(segments) {
+  // TODO: raw: true → tier: null 로 바꾼다. Line typedef 가 이미 tier 로 정의돼
   state.lines = segments.map((s) => ({
     start: s.start, end: s.end, orig: s.text, trans: "", raw: true,
   }));
@@ -490,9 +492,15 @@ function seedRawLines(segments) {
 }
 
 function mergeTranslated(lines, t0, t1) {
+  // TODO: ★ 이 필터가 설계 D 에서 가장 위험한 한 줄이다. 조건을 l.raw 에서
+  // TODO: 들어오는 lines 에 tier: "full" 을 찍는다. 안 찍으면 tier 가 undefined 라
   const kept = state.lines.filter((l) => !(l.raw && l.start >= t0 && l.start < t1));
   state.lines = kept.concat(lines).sort((a, b) => a.start - b.start);   // I2
   state.idx = -2;
+}
+
+function applyFast(i0, trans) {
+  throw new Error("not implemented");
 }
 
 function findLine(t) {
@@ -595,8 +603,10 @@ async function start() {
 
     state.perf.tSegs = performance.now() - state.perf.t0;
     seedRawLines(segments);        // I1: 이 시점부터 화면은 비지 않는다
+    // TODO: 여기서 document.documentElement 에 클래스를 붙여 유튜브 native 자막을
 
     const TRANSLATE_CHUNK = 48;
+    // TODO: 크기가 둘로 갈린다. full 격자는 12 (LLM 기준 9.7초), fast 미리보기는
     const CTX_N = 8;
     const chunks = [];
     for (let i = 0; i < segments.length; i += TRANSLATE_CHUNK) {
@@ -616,6 +626,7 @@ async function start() {
       }
       return best;
     };
+    // TODO: 등급 판정을 여기 붙인다. 위 sc 가 이미 거리다 — sc === -1 이면 지금
 
     let done = 0, failed = 0;
     const retried = new Set();     // 청크당 재큐 1회 한정 (I5)
@@ -634,6 +645,8 @@ async function start() {
           }, sig);
           if (state.gen !== myGen || !state.active) return;   // I6
           state.perf.chunkMs.push(Math.round(performance.now() - tReq));
+          // TODO: 등급으로 갈린다. fast 면 applyFast(c.i0, res.t), full 이면
+          // TODO: fast 로 받은 구간은 pending 에 되돌려 full 로 한 번 더 받는다.
           mergeTranslated(lines, c.t0, c.t1);                 // I2·I3·I4
           if (!state.perf.tFirstTrans) state.perf.tFirstTrans = performance.now() - state.perf.t0;
           log(`번역 ${++done}/${chunks.length} 청크 (${state.lines.length}줄)`);
@@ -656,6 +669,7 @@ async function start() {
       tPlayer: Math.round(p.tPlayer), tSegs: Math.round(p.tSegs),
       tFirstPaint: Math.round(p.tFirstPaint), tFirstTrans: Math.round(p.tFirstTrans),
       chunkMedian: p.chunkMs.slice().sort((a, b) => a - b)[p.chunkMs.length >> 1],
+      // TODO: tierCounts 도 함께 찍는다. fast+full 이 청크 수보다 얼마나 큰지가
       // TODO: segsPerChunk 와 토큰 통계(중앙값, reasoning 비중)를 함께 찍는다.
       tAllDone: Math.round(performance.now() - p.t0), chunks: chunks.length, failed,
     });
@@ -670,6 +684,7 @@ async function start() {
 function stop({ keepBox = false } = {}) {
   stopAsr();
   if (state.rafId) cancelAnimationFrame(state.rafId);
+  // TODO: seedRawLines 에서 붙인 native 자막 숨김 클래스를 여기서 떼어낸다.
   state.abort?.abort();   // I7: 진행 중인 요청을 실제로 끊는다
   state.gen++;            // I6: 이 세대의 남은 응답을 무효화
   Object.assign(state, { rafId: null, lines: [], idx: -1, loop: false, active: false, abort: null });
