@@ -1,16 +1,22 @@
 
 
 
-const LLM_MODEL = "gpt-4o-mini";
+const LLM_MODEL = "gpt-4.1-mini";
 const DEFAULT_LLM_URL = "https://api.openai.com/v1/chat/completions";
-const REASONING = "low";     // 번역은 추론이 거의 필요 없음. none 도 가능
+const REASONING = "low";     // full 등급 전용. fast 는 none (translateBatch 참조)
 const LLM_TIMEOUT_MS = 90000;  // LLM 호출 1회의 상한. 멈춘 업스트림이 슬롯을 영구 점유하지 못하게 한다
 const BATCH = 200;           // 컨텍스트 1.05M 이라 넉넉히. 문맥이 클수록 번역 품질↑
 const CONCURRENCY = 3;
 const MAX_SEGMENTS = 8000;
 const MAX_CARDS = 2000;
 
-// TODO: 바로 아래에 FAST_SYSTEM 을 신설한다. 조각별 1:1 번역만 시키고 병합·분할·
+const FAST_SYSTEM = (target) => `Translate each numbered subtitle fragment into natural ${target}.
+Keep the same numbering and the same number of items. Do not merge, split,
+reorder, or explain. A fragment may be cut mid-sentence — translate it as the
+partial phrase it is, using the surrounding fragments to resolve meaning.
+Output ONLY: {"t":["...","..."]} — one translation per input, same order, same count.
+No markdown fences, no commentary.`;
+
 const SYSTEM = (target) => `You merge broken YouTube caption fragments into natural subtitle lines and translate them for a language learner.
 
 Work in two steps:
@@ -63,11 +69,16 @@ async function sha1(str) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "full") {
-  const payload =
-    ctxB.map((t) => `CTX-: ${t}`).join("\n") +
-    (ctxB.length ? "\n" : "") +
-    batch.map((s, i) => `${i}: ${s.text}`).join("\n") +
-    (ctxA.length ? "\n" + ctxA.map((t) => `CTX+: ${t}`).join("\n") : "");
+  const fast = mode === "fast";
+  const numbered = batch.map((s, i) => `${i}: ${s.text}`).join("\n");
+  const payload = fast
+    ? numbered
+    : ctxB.map((t) => `CTX-: ${t}`).join("\n") +
+      (ctxB.length ? "\n" : "") +
+      numbered +
+      (ctxA.length ? "\n" + ctxA.map((t) => `CTX+: ${t}`).join("\n") : "");
+
+  let lastUsage;
 
   // TODO: 아래 fetch 에 AbortController + LLM_TIMEOUT_MS 를 건다. 지금은 타임아웃이
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -80,11 +91,10 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
         },
         body: JSON.stringify({
           model: LLM_MODEL,
-          reasoning: { effort: REASONING },
+          reasoning: { effort: fast ? "none" : REASONING },
           response_format: { type: "json_object" },
-          // TODO: mode 로 프롬프트를 고른다 — fast 면 FAST_SYSTEM, full 이면 SYSTEM.
           messages: [
-            { role: "system", content: SYSTEM(target) },
+            { role: "system", content: fast ? FAST_SYSTEM(target) : SYSTEM(target) },
             { role: "user", content: payload },
           ],
         }),
@@ -96,12 +106,23 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
       }
       if (!res.ok) throw new Error(`llm ${res.status}`);
 
-      // TODO: data.usage 를 여기서 붙잡아 아래 두 return 으로 실어 보낸다.
       const data = await res.json();
+      if (data.usage) lastUsage = data.usage;
       const parsed = JSON.parse(data.choices[0].message.content);
+
+      if (fast) {
+        const t = parsed.t;
+        if (!Array.isArray(t) || t.length !== batch.length) {
+          throw new Error(`fast 길이 불일치 ${t?.length}/${batch.length}`);
+        }
+        return {
+          t: t.map((x) => String(x ?? "").trim()),
+          ...(lastUsage ? { usage: lastUsage } : {}),
+        };
+      }
+
       const out = [];
 
-      // TODO: mode=fast 면 아래 파서를 타지 않고 parsed.t 를 그대로 쓴다.
       for (const ln of parsed.lines || []) {
         const s = Math.max(0, Math.min(Number(ln.s) | 0, batch.length - 1));
         const e = Math.max(s, Math.min(Number(ln.e) | 0, batch.length - 1));
@@ -132,19 +153,25 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
         }
         i = j + 1;
       }
-      // TODO: 성공 경로. 위에서 붙잡은 usage 를 함께 반환한다.
-      if (out.length) return { lines: out.map(({ s, e, ...rest }) => rest) };
+      if (out.length) {
+        return {
+          lines: out.map(({ s, e, ...rest }) => rest),
+          ...(lastUsage ? { usage: lastUsage } : {}),
+        };
+      }
     } catch {
       if (attempt === 2) break;
       await sleep(500 * 2 ** attempt);
     }
   }
 
-  // TODO: mode=fast 의 실패 형태는 이것과 다르다. 원문을 돌려줄 수 없으므로
-  // TODO: 실패 경로에도 usage 를 싣는다. 3회 시도 중 일부가 응답은 했지만
+  if (fast) {
+    return { t: batch.map(() => ""), degraded: true, ...(lastUsage ? { usage: lastUsage } : {}) };
+  }
   return {
     lines: batch.map((s) => ({ start: s.start, end: s.end, orig: s.text, trans: "" })),
     degraded: true,
+    ...(lastUsage ? { usage: lastUsage } : {}),
   };
 }
 
@@ -299,7 +326,9 @@ async function translateAll(env, segments, target, ctxB = [], ctxA = [], mode = 
     batches.push(segments.slice(i, i + BATCH));
   }
 
+  const fast = mode === "fast";
   const results = new Array(batches.length);
+  const usages = [];
   let cursor = 0, degraded = 0;
 
   const runner = async () => {
@@ -308,11 +337,12 @@ async function translateAll(env, segments, target, ctxB = [], ctxA = [], mode = 
       const r = await translateBatch(
         env, batches[my], target,
         my === 0 ? ctxB : [],
-        my === batches.length - 1 ? ctxA : []
+        my === batches.length - 1 ? ctxA : [],
+        mode
       );
-      // TODO: r.usage 를 누산한다. 배치가 여럿일 때 합이 "이 요청이 쓴 토큰"이다.
+      if (r.usage) usages.push(r.usage);      // 합이 "이 요청이 쓴 토큰"이다
       if (r.degraded) degraded++;
-      results[my] = r.lines;
+      results[my] = fast ? r.t : r.lines;
     }
   };
 
@@ -320,17 +350,28 @@ async function translateAll(env, segments, target, ctxB = [], ctxA = [], mode = 
     Array.from({ length: Math.min(CONCURRENCY, batches.length) }, runner)
   );
 
-  // TODO: mode=fast 면 결과를 이어붙이기만 하고 절대 정렬하지 않는다. t 에는
-  // TODO: 누산한 usage 를 반환에 포함한다.
-  return { lines: results.flat().sort((a, b) => a.start - b.start), degraded };
+  const usage = usages.length
+    ? {
+        prompt_tokens: usages.reduce((n, u) => n + (u.prompt_tokens || 0), 0),
+        completion_tokens: usages.reduce((n, u) => n + (u.completion_tokens || 0), 0),
+        completion_tokens_details: {
+          reasoning_tokens: usages.reduce(
+            (n, u) => n + (u.completion_tokens_details?.reasoning_tokens || 0), 0),
+        },
+      }
+    : undefined;
+  const merged = fast
+    ? { t: results.flat() }
+    : { lines: results.flat().sort((a, b) => a.start - b.start) };
+  return { ...merged, degraded, ...(usage ? { usage } : {}) };
 }
 
 async function handleSubtitle(request, env, ctx) {
   let body;
   try { body = await request.json(); } catch { return json({ error: "invalid json" }, 400); }
 
-  // TODO: mode 를 꺼낸다. 기본값은 "full" — 값이 없으면 지금 동작을 그대로
   const { videoId, lang = "", target = "Korean", segments, ctxBefore, ctxAfter } = body;
+  const mode = body.mode === "fast" ? "fast" : "full";
   if (!videoId || !Array.isArray(segments) || !segments.length) {
     return json({ error: "videoId 와 segments 가 필요합니다" }, 400);
   }
@@ -344,12 +385,10 @@ async function handleSubtitle(request, env, ctx) {
   const fingerprint = await sha1(
     [...ctxB, "\u0002", ...segments.map((s) => s.text), "\u0002", ...ctxA].join("\u0001")
   );
-  // TODO: 캐시 키에 mode 를 반드시 넣는다. 지문은 조각 텍스트로만 만들어지므로
-  // TODO: 조건부 v7 승격. 청크 크기 변경만으로는 올릴 필요가 없다 — 조각 묶음이
-  const key = `sub:v6:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;  // v6: 기계 분할, 85자 (W2)
+  const key = `sub:v7:${mode}:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;
 
   const hit = env.SUBS && (await env.SUBS.get(key, "json"));
-  if (hit) return json({ lines: hit, cached: true });
+  if (hit) return json(mode === "fast" ? { t: hit, cached: true } : { lines: hit, cached: true });
 
   if (!env.OPENAI_API_KEY) return json({ error: "OPENAI_API_KEY 미설정" }, 500);
 
@@ -361,16 +400,24 @@ async function handleSubtitle(request, env, ctx) {
       text: s.text.trim().slice(0, 400),
     }));
 
-  // TODO: translateAll 결과에서 usage 도 함께 받는다.
-  let { lines, degraded } = await translateAll(env, clean, target, ctxB, ctxA);
-  // TODO: mode=full 일 때만 부른다. fast 결과는 문자열 배열이라 l.orig 가 없어
+  if (mode === "fast" && clean.length !== segments.length) {
+    return json({ error: "fast 는 빈 조각을 허용하지 않습니다" }, 400);
+  }
+
+  let { lines, t, degraded, usage } = await translateAll(env, clean, target, ctxB, ctxA, mode);
+
+  if (mode === "fast") {
+    if (!t?.length) return json({ error: "번역 실패" }, 502);
+    if (env.SUBS && !degraded) ctx.waitUntil(env.SUBS.put(key, JSON.stringify(t)));
+    return json({ t, cached: false, degraded: degraded > 0, ...(usage ? { usage } : {}) });
+  }
+
   lines = await enforceShortLines(env, lines);   // 캐시에도 분할된 형태로 저장된다
   if (!lines.length) return json({ error: "번역 실패" }, 502);
 
   if (env.SUBS && !degraded) ctx.waitUntil(env.SUBS.put(key, JSON.stringify(lines)));
 
-  // TODO: 응답에 usage 를 싣는다. 위 캐시 히트 return 에는 싣지 않는다 —
-  return json({ lines, cached: false, degraded: degraded > 0 });
+  return json({ lines, cached: false, degraded: degraded > 0, ...(usage ? { usage } : {}) });
 }
 
 const ASR_MODEL = "whisper-large-v3";
