@@ -27,7 +27,11 @@ let state = {
   asr: null,      // 전사 모드 세션 (자막 트랙 없는 영상)
   gen: 0,         // start() 세대 번호. 같은 영상을 재시작해도 지난 세대 응답을 가려낸다 (I6)
   abort: null,
-  perf: { t0: 0, tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0, chunkMs: [] },
+  perf: {
+    t0: 0, tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0,
+    chunkMs: [], segsPerChunk: 0, tokens: [],
+    tierCounts: { fast: 0, full: 0 },
+  },
 };
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -151,7 +155,7 @@ async function scrapeTranscriptPanel() {
   return segments;
 }
 
-async function requestTranslation(videoId, lang, segments, ctx = {}, signal = null) {
+async function requestTranslation(videoId, lang, segments, ctx = {}, signal = null, mode = "full") {
   // TODO: 요청 1회의 타임아웃을 건다. 내부에 AbortController 를 만들고 전달받은
   for (let attempt = 0; ; attempt++) {
     try {
@@ -166,15 +170,23 @@ async function requestTranslation(videoId, lang, segments, ctx = {}, signal = nu
           segments,
           ctxBefore: ctx.before || [],   // 청크 경계에서도 번역이 이어지게
           ctxAfter: ctx.after || [],
+          mode,
         }),
       });
       if (!res.ok) {
         const detail = await res.text().catch(() => "");
         throw new Error(`서버 ${res.status} ${detail.slice(0, 120)}`);
       }
-      const { lines } = await res.json();
+      const payload = await res.json();
+      if (mode === "fast") {
+        if (!Array.isArray(payload.t) || payload.t.length !== segments.length) {
+          throw new Error(`fast 길이 불일치 ${payload.t?.length}/${segments.length}`);
+        }
+        return { t: payload.t, usage: payload.usage };
+      }
+      const lines = payload.lines;
       if (!Array.isArray(lines) || !lines.length) throw new Error("빈 응답");
-      return lines;
+      return { lines, usage: payload.usage };
     } catch (e) {
       if (signal?.aborted) throw e;        // 세션 종료 — 재시도하지 않는다 (I7)
       if (attempt >= 1) throw e;           // 1회 재시도 후 포기
@@ -478,7 +490,7 @@ function positionOverlay() {
 
 function seedRawLines(segments) {
   state.lines = segments.map((s) => ({
-    start: s.start, end: s.end, orig: s.text, trans: "", raw: true,
+    start: s.start, end: s.end, orig: s.text, trans: "", tier: null,
   }));
   state.idx = -2;                 // 다음 render 가 다시 계산하게
   state.perf.tFirstPaint = performance.now() - state.perf.t0;
@@ -486,8 +498,24 @@ function seedRawLines(segments) {
 }
 
 function mergeTranslated(lines, t0, t1) {
-  const kept = state.lines.filter((l) => !(l.raw && l.start >= t0 && l.start < t1));
-  state.lines = kept.concat(lines).sort((a, b) => a.start - b.start);   // I2
+  const kept = state.lines.filter((l) => !(l.tier !== "full" && l.start >= t0 && l.end <= t1));
+  const stamped = lines.map((l) => ({ ...l, tier: "full" }));            // I21
+  state.lines = kept.concat(stamped).sort((a, b) => a.start - b.start);  // I2
+  state.idx = -2;
+}
+
+function applyFast(segs, trans) {
+  let i = 0;
+  for (let j = 0; j < segs.length; j++) {
+    const s = segs[j];
+    while (i < state.lines.length && state.lines[i].start < s.start) i++;
+    const line = state.lines[i];
+    if (!line || line.start !== s.start) continue;   // 이미 full 이 덮어 사라진 줄
+    if (line.tier === "full") continue;              // I21
+    if (!trans[j]) continue;                         // I5: 빈 번역은 원문 유지
+    line.trans = trans[j];
+    line.tier = "fast";
+  }
   state.idx = -2;
 }
 
@@ -565,7 +593,10 @@ async function start() {
   const myGen = ++state.gen;                  // I6
   state.abort = new AbortController();
   const sig = state.abort.signal;             // I8: 지역 캡처 (stop() 이 state.abort 를 비운다)
-  state.perf = { t0: performance.now(), tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0, chunkMs: [] };
+  state.perf = {
+    t0: performance.now(), tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0,
+    chunkMs: [], segsPerChunk: 0, tokens: [], tierCounts: { fast: 0, full: 0 },
+  };
   syncBar();
 
   try {
@@ -591,8 +622,11 @@ async function start() {
 
     state.perf.tSegs = performance.now() - state.perf.t0;
     seedRawLines(segments);        // I1: 이 시점부터 화면은 비지 않는다
+    document.documentElement.classList.add("ytdual-on");
 
-    const TRANSLATE_CHUNK = 48;
+    const TRANSLATE_CHUNK = 12;
+    const FAST_CHUNK = 8;
+    state.perf.segsPerChunk = TRANSLATE_CHUNK;
     const CTX_N = 8;
     const chunks = [];
     for (let i = 0; i < segments.length; i += TRANSLATE_CHUNK) {
@@ -610,28 +644,42 @@ async function start() {
           : 1e6 + (t - s0);                           // 지나간 쪽은 맨 뒤
         if (sc < bestScore) { bestScore = sc; best = c; }
       }
-      return best;
+      return best && { c: best, playing: bestScore === -1 };
     };
 
     let done = 0, failed = 0;
-    const retried = new Set();     // 청크당 재큐 1회 한정 (I5)
+    const retried = new Set();     // 청크당 실패 재큐 1회 한정 (I5)
+    const previewed = new Set();   // fast 미리보기를 이미 받은 청크. 승급과 실패 재큐를
     const runner = async () => {
       for (;;) {
         if (state.gen !== myGen || !state.active) return;   // I6
-        const c = nextChunk();
-        if (!c) return;
+        const picked = nextChunk();
+        if (!picked) return;
+        const { c, playing } = picked;
+        const mode = playing && !previewed.has(c) ? "fast" : "full";
+        const segs = mode === "fast" ? c.segs.slice(0, FAST_CHUNK) : c.segs;
         pending.delete(c);
         const tReq = performance.now();
         try {
-          const lines = await requestTranslation(videoId, track.languageCode, c.segs, {
+          const res = await requestTranslation(videoId, track.languageCode, segs, {
             before: segments.slice(Math.max(0, c.i0 - CTX_N), c.i0).map((s) => s.text),
-            after: segments.slice(c.i0 + c.segs.length, c.i0 + c.segs.length + CTX_N).map((s) => s.text),
-          }, sig);
+            after: segments.slice(c.i0 + segs.length, c.i0 + segs.length + CTX_N).map((s) => s.text),
+          }, sig, mode);
           if (state.gen !== myGen || !state.active) return;   // I6
           state.perf.chunkMs.push(Math.round(performance.now() - tReq));
-          mergeTranslated(lines, c.t0, c.t1);                 // I2·I3·I4
+          state.perf.tokens.push(res.usage?.completion_tokens ?? null);
+          if (mode === "fast") {
+            applyFast(segs, res.t);                          // I2·I3·I5·I21·I22
+            state.perf.tierCounts.fast++;
+            previewed.add(c);
+            pending.add(c);   // full 로 승급. 안 되돌리면 거친 번역인 채로 영영 남는다
+          } else {
+            mergeTranslated(res.lines, c.t0, c.t1);          // I2·I3·I4·I5·I23
+            state.perf.tierCounts.full++;
+            done++;
+          }
           if (!state.perf.tFirstTrans) state.perf.tFirstTrans = performance.now() - state.perf.t0;
-          log(`번역 ${++done}/${chunks.length} 청크 (${state.lines.length}줄)`);
+          log(`번역 ${done}/${chunks.length} 청크 (${mode}, ${state.lines.length}줄)`);
         } catch (e) {
           if (sig.aborted || state.gen !== myGen) return;     // 세션 종료는 실패가 아니다
           if (!retried.has(c)) { retried.add(c); pending.add(c); continue; }
@@ -651,6 +699,8 @@ async function start() {
       tFirstPaint: Math.round(p.tFirstPaint), tFirstTrans: Math.round(p.tFirstTrans),
       chunkMedian: p.chunkMs.slice().sort((a, b) => a - b)[p.chunkMs.length >> 1],
       tAllDone: Math.round(performance.now() - p.t0), chunks: chunks.length, failed,
+      segsPerChunk: p.segsPerChunk, tierCounts: p.tierCounts,
+      tokMedian: p.tokens.filter((t) => t != null).sort((a, b) => a - b)[p.tokens.length >> 1] ?? null,
     });
   } catch (e) {
     console.error("[YT Dual]", e);
@@ -663,6 +713,7 @@ async function start() {
 function stop({ keepBox = false } = {}) {
   stopAsr();
   if (state.rafId) cancelAnimationFrame(state.rafId);
+  document.documentElement.classList.remove("ytdual-on");
   state.abort?.abort();   // I7: 진행 중인 요청을 실제로 끊는다
   state.gen++;            // I6: 이 세대의 남은 응답을 무효화
   Object.assign(state, { rafId: null, lines: [], idx: -1, loop: false, active: false, abort: null });

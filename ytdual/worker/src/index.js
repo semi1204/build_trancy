@@ -1,12 +1,21 @@
 
-const LLM_MODEL = "gpt-4o-mini";
+
+
+const LLM_MODEL = "gpt-4.1-mini";
 const DEFAULT_LLM_URL = "https://api.openai.com/v1/chat/completions";
-const REASONING = "low";     // 번역은 추론이 거의 필요 없음. none 도 가능
+const REASONING = "low";     // full 등급 전용. fast 는 none (translateBatch 참조)
 const LLM_TIMEOUT_MS = 90000;  // LLM 호출 1회의 상한. 멈춘 업스트림이 슬롯을 영구 점유하지 못하게 한다
 const BATCH = 200;           // 컨텍스트 1.05M 이라 넉넉히. 문맥이 클수록 번역 품질↑
 const CONCURRENCY = 3;
 const MAX_SEGMENTS = 8000;
 const MAX_CARDS = 2000;
+
+const FAST_SYSTEM = (target) => `Translate each numbered subtitle fragment into natural ${target}.
+Keep the same numbering and the same number of items. Do not merge, split,
+reorder, or explain. A fragment may be cut mid-sentence — translate it as the
+partial phrase it is, using the surrounding fragments to resolve meaning.
+Output ONLY: {"t":["...","..."]} — one translation per input, same order, same count.
+No markdown fences, no commentary.`;
 
 const SYSTEM = (target) => `You merge broken YouTube caption fragments into natural subtitle lines and translate them for a language learner.
 
@@ -59,12 +68,17 @@ async function sha1(str) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function translateBatch(env, batch, target, ctxB = [], ctxA = []) {
-  const payload =
-    ctxB.map((t) => `CTX-: ${t}`).join("\n") +
-    (ctxB.length ? "\n" : "") +
-    batch.map((s, i) => `${i}: ${s.text}`).join("\n") +
-    (ctxA.length ? "\n" + ctxA.map((t) => `CTX+: ${t}`).join("\n") : "");
+async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "full") {
+  const fast = mode === "fast";
+  const numbered = batch.map((s, i) => `${i}: ${s.text}`).join("\n");
+  const payload = fast
+    ? numbered
+    : ctxB.map((t) => `CTX-: ${t}`).join("\n") +
+      (ctxB.length ? "\n" : "") +
+      numbered +
+      (ctxA.length ? "\n" + ctxA.map((t) => `CTX+: ${t}`).join("\n") : "");
+
+  let lastUsage;
 
   // TODO: 아래 fetch 에 AbortController + LLM_TIMEOUT_MS 를 건다. 지금은 타임아웃이
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -77,10 +91,10 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = []) {
         },
         body: JSON.stringify({
           model: LLM_MODEL,
-          reasoning: { effort: REASONING },
+          reasoning: { effort: fast ? "none" : REASONING },
           response_format: { type: "json_object" },
           messages: [
-            { role: "system", content: SYSTEM(target) },
+            { role: "system", content: fast ? FAST_SYSTEM(target) : SYSTEM(target) },
             { role: "user", content: payload },
           ],
         }),
@@ -93,7 +107,20 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = []) {
       if (!res.ok) throw new Error(`llm ${res.status}`);
 
       const data = await res.json();
+      if (data.usage) lastUsage = data.usage;
       const parsed = JSON.parse(data.choices[0].message.content);
+
+      if (fast) {
+        const t = parsed.t;
+        if (!Array.isArray(t) || t.length !== batch.length) {
+          throw new Error(`fast 길이 불일치 ${t?.length}/${batch.length}`);
+        }
+        return {
+          t: t.map((x) => String(x ?? "").trim()),
+          ...(lastUsage ? { usage: lastUsage } : {}),
+        };
+      }
+
       const out = [];
 
       for (const ln of parsed.lines || []) {
@@ -126,16 +153,25 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = []) {
         }
         i = j + 1;
       }
-      if (out.length) return { lines: out.map(({ s, e, ...rest }) => rest) };
+      if (out.length) {
+        return {
+          lines: out.map(({ s, e, ...rest }) => rest),
+          ...(lastUsage ? { usage: lastUsage } : {}),
+        };
+      }
     } catch {
       if (attempt === 2) break;
       await sleep(500 * 2 ** attempt);
     }
   }
 
+  if (fast) {
+    return { t: batch.map(() => ""), degraded: true, ...(lastUsage ? { usage: lastUsage } : {}) };
+  }
   return {
     lines: batch.map((s) => ({ start: s.start, end: s.end, orig: s.text, trans: "" })),
     degraded: true,
+    ...(lastUsage ? { usage: lastUsage } : {}),
   };
 }
 
@@ -284,13 +320,15 @@ async function enforceShortLines(env, lines) {
   return out;
 }
 
-async function translateAll(env, segments, target, ctxB = [], ctxA = []) {
+async function translateAll(env, segments, target, ctxB = [], ctxA = [], mode = "full") {
   const batches = [];
   for (let i = 0; i < segments.length; i += BATCH) {
     batches.push(segments.slice(i, i + BATCH));
   }
 
+  const fast = mode === "fast";
   const results = new Array(batches.length);
+  const usages = [];
   let cursor = 0, degraded = 0;
 
   const runner = async () => {
@@ -299,10 +337,12 @@ async function translateAll(env, segments, target, ctxB = [], ctxA = []) {
       const r = await translateBatch(
         env, batches[my], target,
         my === 0 ? ctxB : [],
-        my === batches.length - 1 ? ctxA : []
+        my === batches.length - 1 ? ctxA : [],
+        mode
       );
+      if (r.usage) usages.push(r.usage);      // 합이 "이 요청이 쓴 토큰"이다
       if (r.degraded) degraded++;
-      results[my] = r.lines;
+      results[my] = fast ? r.t : r.lines;
     }
   };
 
@@ -310,7 +350,20 @@ async function translateAll(env, segments, target, ctxB = [], ctxA = []) {
     Array.from({ length: Math.min(CONCURRENCY, batches.length) }, runner)
   );
 
-  return { lines: results.flat().sort((a, b) => a.start - b.start), degraded };
+  const usage = usages.length
+    ? {
+        prompt_tokens: usages.reduce((n, u) => n + (u.prompt_tokens || 0), 0),
+        completion_tokens: usages.reduce((n, u) => n + (u.completion_tokens || 0), 0),
+        completion_tokens_details: {
+          reasoning_tokens: usages.reduce(
+            (n, u) => n + (u.completion_tokens_details?.reasoning_tokens || 0), 0),
+        },
+      }
+    : undefined;
+  const merged = fast
+    ? { t: results.flat() }
+    : { lines: results.flat().sort((a, b) => a.start - b.start) };
+  return { ...merged, degraded, ...(usage ? { usage } : {}) };
 }
 
 async function handleSubtitle(request, env, ctx) {
@@ -318,6 +371,7 @@ async function handleSubtitle(request, env, ctx) {
   try { body = await request.json(); } catch { return json({ error: "invalid json" }, 400); }
 
   const { videoId, lang = "", target = "Korean", segments, ctxBefore, ctxAfter } = body;
+  const mode = body.mode === "fast" ? "fast" : "full";
   if (!videoId || !Array.isArray(segments) || !segments.length) {
     return json({ error: "videoId 와 segments 가 필요합니다" }, 400);
   }
@@ -331,10 +385,10 @@ async function handleSubtitle(request, env, ctx) {
   const fingerprint = await sha1(
     [...ctxB, "\u0002", ...segments.map((s) => s.text), "\u0002", ...ctxA].join("\u0001")
   );
-  const key = `sub:v6:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;  // v6: 기계 분할, 85자 (W2)
+  const key = `sub:v7:${mode}:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;
 
   const hit = env.SUBS && (await env.SUBS.get(key, "json"));
-  if (hit) return json({ lines: hit, cached: true });
+  if (hit) return json(mode === "fast" ? { t: hit, cached: true } : { lines: hit, cached: true });
 
   if (!env.OPENAI_API_KEY) return json({ error: "OPENAI_API_KEY 미설정" }, 500);
 
@@ -346,13 +400,24 @@ async function handleSubtitle(request, env, ctx) {
       text: s.text.trim().slice(0, 400),
     }));
 
-  let { lines, degraded } = await translateAll(env, clean, target, ctxB, ctxA);
+  if (mode === "fast" && clean.length !== segments.length) {
+    return json({ error: "fast 는 빈 조각을 허용하지 않습니다" }, 400);
+  }
+
+  let { lines, t, degraded, usage } = await translateAll(env, clean, target, ctxB, ctxA, mode);
+
+  if (mode === "fast") {
+    if (!t?.length) return json({ error: "번역 실패" }, 502);
+    if (env.SUBS && !degraded) ctx.waitUntil(env.SUBS.put(key, JSON.stringify(t)));
+    return json({ t, cached: false, degraded: degraded > 0, ...(usage ? { usage } : {}) });
+  }
+
   lines = await enforceShortLines(env, lines);   // 캐시에도 분할된 형태로 저장된다
   if (!lines.length) return json({ error: "번역 실패" }, 502);
 
   if (env.SUBS && !degraded) ctx.waitUntil(env.SUBS.put(key, JSON.stringify(lines)));
 
-  return json({ lines, cached: false, degraded: degraded > 0 });
+  return json({ lines, cached: false, degraded: degraded > 0, ...(usage ? { usage } : {}) });
 }
 
 const ASR_MODEL = "whisper-large-v3";
