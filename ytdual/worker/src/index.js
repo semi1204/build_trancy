@@ -4,7 +4,10 @@
 const LLM_MODEL = "gpt-4.1-mini";
 const DEFAULT_LLM_URL = "https://api.openai.com/v1/chat/completions";
 const REASONING = "low";     // full 등급 전용. fast 는 none (translateBatch 참조)
-const LLM_TIMEOUT_MS = 90000;  // LLM 호출 1회의 상한. 멈춘 업스트림이 슬롯을 영구 점유하지 못하게 한다
+const LLM_TIMEOUT_MS = 165000;   // full 1회 상한. 실측 최대 54.9초의 3배
+const FAST_TIMEOUT_MS = 36000;   // fast 1회 상한. 실측 p90 11.5초의 3배
+const LLM_ATTEMPTS = 3;          // full: 실패하면 그 구간이 원문으로 남으므로 끈질기게
+const FAST_ATTEMPTS = 2;         // fast: 안 되면 full 이 처리한다
 const BATCH = 200;           // 컨텍스트 1.05M 이라 넉넉히. 문맥이 클수록 번역 품질↑
 const CONCURRENCY = 3;
 const MAX_SEGMENTS = 8000;
@@ -68,6 +71,23 @@ async function sha1(str) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function fillUncovered(batch, out) {
+  const covered = new Uint8Array(batch.length);
+  for (const l of out) for (let i = l.s; i <= l.e; i++) covered[i] = 1;
+  let added = false;
+  for (let i = 0; i < batch.length; i++) {
+    if (covered[i]) continue;
+    out.push({
+      s: i, e: i,
+      start: batch[i].start, end: batch[i].end,
+      orig: batch[i].text, trans: "",
+    });
+    added = true;
+  }
+  if (added) out.sort((a, b) => a.s - b.s || a.e - b.e);
+  return out;
+}
+
 async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "full") {
   const fast = mode === "fast";
   const numbered = batch.map((s, i) => `${i}: ${s.text}`).join("\n");
@@ -80,11 +100,14 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
 
   let lastUsage;
 
-  // TODO: 아래 fetch 에 AbortController + LLM_TIMEOUT_MS 를 건다. 지금은 타임아웃이
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const attempts = fast ? FAST_ATTEMPTS : LLM_ATTEMPTS;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), fast ? FAST_TIMEOUT_MS : LLM_TIMEOUT_MS);
     try {
       const res = await fetch(env.LLM_URL || DEFAULT_LLM_URL, {
         method: "POST",
+        signal: ctl.signal,
         headers: {
           Authorization: `Bearer ${env.OPENAI_API_KEY}`,
           "Content-Type": "application/json",
@@ -137,6 +160,7 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
           trans: String(ln.t ?? "").trim(),
         });
       }
+      fillUncovered(batch, out);
       let i = 0;
       while (i < out.length) {
         let j = i;
@@ -160,8 +184,10 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
         };
       }
     } catch {
-      if (attempt === 2) break;
+      if (attempt === attempts - 1) break;
       await sleep(500 * 2 ** attempt);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -225,22 +251,67 @@ function packToK(pieces, k) {
   return groups;
 }
 
-function splitLine(line) {
-  if (line.orig.length <= MAX_LINE_CHARS) return [line];
-  const oParts = packByCap(clausePieces(line.orig));
-  const n = oParts.length;
-  if (n < 2) return [line];
-  const tParts = line.trans ? packToK(clausePieces(line.trans), n) : [];
+function splitTransToK(text, k) {
+  const t = String(text).trim();
+  if (k < 2) return t ? [t] : [];
+
+  const byClause = packToK(clausePieces(t), k);
+  if (byClause.length === k && byClause.every((p) => p.trim())) return byClause;
+
+  const out = [];
+  let rest = t;
+  for (let i = 0; i < k - 1; i++) {
+    const want = Math.round(rest.length / (k - i));
+    if (want < 1 || rest.length - want < k - i - 1) return [];   // 남은 글자가 조각 수보다 적다
+    let cut = rest.lastIndexOf(" ", want);
+    if (cut < want / 2) {
+      const fwd = rest.indexOf(" ", want);
+      cut = fwd > 0 && fwd < want * 1.5 ? fwd : want;
+    }
+    const head = rest.slice(0, cut).trim();
+    const tail = rest.slice(cut).trim();
+    if (!head || !tail) return [];
+    out.push(head);
+    rest = tail;
+  }
+  out.push(rest);
+  return out.length === k && out.every((p) => p.trim()) ? out : [];
+}
+
+function emitParts(line, oParts, tParts) {
   const dur = line.end - line.start;
   const total = oParts.reduce((s, p) => s + p.length, 0) || 1;
   const out = [];
   let acc = 0;
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < oParts.length; i++) {
     const start = line.start + (dur * acc) / total;
     acc += oParts[i].length;
     out.push({ start, end: line.start + (dur * acc) / total, orig: oParts[i], trans: tParts[i] || "" });
   }
   return out;
+}
+
+function splitLine(line) {
+  if (line.orig.length <= MAX_LINE_CHARS) return [line];
+  const oPieces = clausePieces(line.orig);
+  const capParts = packByCap(oPieces);
+  const n = capParts.length;
+  if (n < 2) return [line];
+  if (!line.trans) return emitParts(line, capParts, []);
+
+  const tPieces = clausePieces(line.trans);
+  const k = Math.min(n, tPieces.length);
+  if (k >= 2) {
+    const o = packToK(oPieces, k), t = packToK(tPieces, k);
+    if (o.length === k && t.length === k &&
+        o.every((x) => x.trim()) && t.every((x) => x.trim())) {
+      return emitParts(line, o, t);
+    }
+  }
+
+  const tParts = splitTransToK(line.trans, n);
+  if (tParts.length !== n) return [line];
+  return emitParts(line, capParts, tParts);
 }
 
 const SPLIT_SYSTEM = `You split subtitle line pairs into shorter aligned pairs.
@@ -385,7 +456,7 @@ async function handleSubtitle(request, env, ctx) {
   const fingerprint = await sha1(
     [...ctxB, "\u0002", ...segments.map((s) => s.text), "\u0002", ...ctxA].join("\u0001")
   );
-  const key = `sub:v7:${mode}:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;
+  const key = `sub:v8:${mode}:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;
 
   const hit = env.SUBS && (await env.SUBS.get(key, "json"));
   if (hit) return json(mode === "fast" ? { t: hit, cached: true } : { lines: hit, cached: true });

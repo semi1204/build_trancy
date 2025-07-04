@@ -82,25 +82,7 @@ async function fetchPlayerResponse(videoId) {
   return JSON.parse(raw);
 }
 
-function pickTrack(player) {
-  const tracks =
-    player?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
-  if (!tracks.length) return null;
-  const score = (t) =>
-    (cfg.prefer && t.languageCode?.startsWith(cfg.prefer) ? 2 : 0) +
-    (t.kind === "asr" ? 0 : 1);
-  return tracks.slice().sort((a, b) => score(b) - score(a))[0];
-}
-
-async function fetchSegments(track) {
-  const url = new URL(track.baseUrl);
-  url.searchParams.set("fmt", "json3");
-  const res = await fetch(url.toString(), { credentials: "include" });
-  if (!res.ok) throw new Error(`자막 트랙 ${res.status}`);
-  const body = await res.text();
-  if (!body.trim()) return [];
-  const data = JSON.parse(body);
-
+function parseJson3Segments(data) {
   return (data.events || [])
     .filter((e) => e.segs)
     .map((e) => ({
@@ -109,6 +91,83 @@ async function fetchSegments(track) {
       text: e.segs.map((s) => s.utf8).join("").replace(/\s+/g, " ").trim(),
     }))
     .filter((s) => s.text);
+}
+
+const MIN_SEG_SEC = 0.2;   // 겹침 제거 후에도 조각이 사라지지 않게 하는 하한
+const TAIL_SEG_SEC = 8;    // 끝을 알 수 없는 마지막 조각의 기본 길이 (패널 수집용)
+function normalizeSegments(segments, duration) {
+  const out = segments
+    .filter((s) => Number.isFinite(s.start) && s.text)
+    .map((s) => ({ ...s, start: Math.max(0, s.start), end: Number(s.end) }))
+    .sort((a, b) => a.start - b.start);
+
+  const limit = Number.isFinite(duration) && duration > 0 ? duration : Infinity;
+  for (let i = 0; i < out.length; i++) {
+    const next = out[i + 1];
+    let end = Number.isNaN(out[i].end) ? out[i].start : out[i].end;
+    if (next) end = Math.min(end, next.start);   // rolling 겹침 제거
+    end = Math.min(end, limit);
+    if (!Number.isFinite(end)) end = out[i].start + TAIL_SEG_SEC;   // 뒤도 길이도 모를 때
+    if (end <= out[i].start) {
+      const room = next ? next.start - out[i].start : MIN_SEG_SEC;
+      end = out[i].start + (room > 0 ? Math.min(MIN_SEG_SEC, room) : MIN_SEG_SEC);
+    }
+    out[i].end = end;
+  }
+  return out;
+}
+
+function sameLang(a, b) {
+  if (!a || !b) return false;
+  const base = (x) => String(x).toLowerCase().split("-")[0];
+  return base(a) === base(b);
+}
+
+function pickTrack(player) {
+  const renderer = player?.captions?.playerCaptionsTracklistRenderer;
+  const tracks = renderer?.captionTracks || [];
+  if (!tracks.length) return null;
+
+  const isTranslated = (t) => !!t.translatedLanguage || String(t.vssId || "").startsWith(".");
+  const pool = tracks.filter((t) => !isTranslated(t));
+  const cands = pool.length ? pool : tracks;
+
+  const audioDefault = renderer?.audioTracks?.[0]?.defaultCaptionTrackIndex;
+  const origin =
+    player?.videoDetails?.defaultAudioLanguage ||
+    tracks.find((t) => t.kind === "asr")?.languageCode ||
+    (Number.isInteger(audioDefault) ? tracks[audioDefault]?.languageCode : null) ||
+    cfg.prefer ||
+    null;
+
+  const score = (t) =>
+    (sameLang(t.languageCode, origin) ? 4 : 0) +
+    (t.kind === "asr" ? 0 : 2) +
+    (sameLang(t.languageCode, cfg.prefer) ? 1 : 0);
+
+  return cands.slice().sort((a, b) => score(b) - score(a))[0];
+}
+
+async function fetchSegments(track) {
+  let res;
+  try {
+    const url = new URL(track.baseUrl);
+    url.searchParams.set("fmt", "json3");
+    res = await fetch(url.toString(), { credentials: "include" });
+  } catch (e) {
+    return { segments: [], reason: "http-error" };
+  }
+  if (!res.ok) return { segments: [], reason: "http-error" };
+  const body = await res.text();
+  if (!body.trim()) return { segments: [], reason: "empty-body" };
+  try {
+    const segments = parseJson3Segments(JSON.parse(body));
+    return segments.length
+      ? { segments, reason: "ok" }
+      : { segments: [], reason: "empty-body" };
+  } catch {
+    return { segments: [], reason: "parse-error" };
+  }
 }
 
 function parseTimestamp(t) {
@@ -123,7 +182,7 @@ async function scrapeTranscriptPanel() {
     const expand = $("tp-yt-paper-button#expand, #description-inline-expander #expand");
     if (expand) { expand.click(); await new Promise((r) => setTimeout(r, 500)); }
     const btn = $("ytd-video-description-transcript-section-renderer button");
-    if (!btn) return [];                   // 자막 없는 영상엔 버튼 자체가 없다
+    if (!btn) return { segments: [], reason: "no-panel" };
     btn.click();
   }
 
@@ -143,55 +202,81 @@ async function scrapeTranscriptPanel() {
     const start = parseTimestamp(tsEl.textContent);
     const text = txtEl.textContent.replace(/\s+/g, " ").trim();
     if (start == null || !text) continue;
-    segments.push({ start, end: 0, text });
+    segments.push({ start, end: Infinity, text });
   }
-  for (let i = 0; i < segments.length; i++) {
-    segments[i].end = i + 1 < segments.length ? segments[i + 1].start : dur || segments[i].start + 8;
+  if (segments.length) {
+    const last = segments[segments.length - 1];
+    last.end = dur || last.start + 8;      // 마지막 조각만 뒤가 없어 따로 정한다
   }
 
   if (!wasOpen) {
     $('ytd-engagement-panel-section-list-renderer[visibility="ENGAGEMENT_PANEL_VISIBILITY_EXPANDED"] #visibility-button button')?.click();
   }
-  return segments;
+  return segments.length
+    ? { segments, reason: "ok" }
+    : { segments: [], reason: "no-panel" };
 }
 
+function chooseSource(player, cap, panel) {
+  if (player?.videoDetails?.isLive) return { kind: "asr", reason: "live" };
+
+  const tracks = player?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+  if (cap.reason === "ok") return { kind: "captions", segments: cap.segments, reason: "timedtext" };
+  if (panel.reason === "ok") return { kind: "captions", segments: panel.segments, reason: "panel" };
+  if (!tracks.length) return { kind: "asr", reason: "no-track" };
+
+  return {
+    kind: "fail",
+    reason: `자막 트랙은 있는데 수집에 실패했습니다 (timedtext: ${cap.reason}, 패널: ${panel.reason})`,
+  };
+}
+
+const REQUEST_TIMEOUT_MS = 510000;   // I12: 워커 최대 소요(498초)보다 크게
+
 async function requestTranslation(videoId, lang, segments, ctx = {}, signal = null, mode = "full") {
-  // TODO: 요청 1회의 타임아웃을 건다. 내부에 AbortController 를 만들고 전달받은
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const res = await fetch(`${cfg.endpoint}/api/subtitle`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal,
-        body: JSON.stringify({
-          videoId,
-          lang,
-          target: cfg.target,
-          segments,
-          ctxBefore: ctx.before || [],   // 청크 경계에서도 번역이 이어지게
-          ctxAfter: ctx.after || [],
-          mode,
-        }),
-      });
-      if (!res.ok) {
-        const detail = await res.text().catch(() => "");
-        throw new Error(`서버 ${res.status} ${detail.slice(0, 120)}`);
-      }
-      const payload = await res.json();
-      if (mode === "fast") {
-        if (!Array.isArray(payload.t) || payload.t.length !== segments.length) {
-          throw new Error(`fast 길이 불일치 ${payload.t?.length}/${segments.length}`);
-        }
-        return { t: payload.t, usage: payload.usage };
-      }
-      const lines = payload.lines;
-      if (!Array.isArray(lines) || !lines.length) throw new Error("빈 응답");
-      return { lines, usage: payload.usage };
-    } catch (e) {
-      if (signal?.aborted) throw e;        // 세션 종료 — 재시도하지 않는다 (I7)
-      if (attempt >= 1) throw e;           // 1회 재시도 후 포기
-      await new Promise((r) => setTimeout(r, 1200));
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(new Error("timeout")), REQUEST_TIMEOUT_MS);
+  const onAbort = () => ctl.abort();
+  if (signal) {
+    if (signal.aborted) ctl.abort();
+    else signal.addEventListener("abort", onAbort);
+  }
+  const cleanup = () => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  };
+
+  try {
+    const res = await fetch(`${cfg.endpoint}/api/subtitle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: ctl.signal,
+      body: JSON.stringify({
+        videoId,
+        lang,
+        target: cfg.target,
+        segments,
+        ctxBefore: ctx.before || [],   // 청크 경계에서도 번역이 이어지게
+        ctxAfter: ctx.after || [],
+        mode,
+      }),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(`서버 ${res.status} ${detail.slice(0, 120)}`);
     }
+    const payload = await res.json();
+    if (mode === "fast") {
+      if (!Array.isArray(payload.t) || payload.t.length !== segments.length) {
+        throw new Error(`fast 길이 불일치 ${payload.t?.length}/${segments.length}`);
+      }
+      return { t: payload.t, usage: payload.usage };
+    }
+    const lines = payload.lines;
+    if (!Array.isArray(lines) || !lines.length) throw new Error("빈 응답");
+    return { lines, usage: payload.usage };
+  } finally {
+    cleanup();
   }
 }
 
@@ -227,6 +312,7 @@ async function transcribeChunk(blob, chunkStart, rate) {
 
 async function appendAsrLines(segments) {
   if (!segments.length) return;
+  segments = normalizeSegments(segments, null);   // 전사분도 같은 규칙을 통과시킨다
   let lines;
   try {
     lines = await requestTranslation(`${state.videoId}#asr`, cfg.prefer || "auto", segments, {
@@ -519,6 +605,13 @@ function applyFast(segs, trans) {
   state.idx = -2;
 }
 
+function fastWindow(segments, chunk, t, size) {
+  let p = chunk.segs.findIndex((s) => s.end >= t);
+  if (p < 0) p = 0;
+  const from = chunk.i0 + p;
+  return { from, segs: segments.slice(from, from + size) };
+}
+
 function findLine(t) {
   const L = state.lines;
   let lo = 0, hi = L.length - 1, best = -1;
@@ -606,26 +699,43 @@ async function start() {
     state.perf.tPlayer = performance.now() - state.perf.t0;
     state.title = player?.videoDetails?.title || document.title;
 
-    if (player?.videoDetails?.isLive) { startAsr(); return; }
-
-    const track = pickTrack(player);
-    let segments = [];
+    const live = !!player?.videoDetails?.isLive;
+    const track = live ? null : pickTrack(player);
+    let cap = { segments: [], reason: "no-track" };
+    let panel = { segments: [], reason: "no-panel" };
     if (track) {
       showStatus("자막 불러오는 중", true);
-      segments = await fetchSegments(track).catch((e) => (log("timedtext 실패", e.message), []));
-      if (!segments.length) {
-        log("timedtext 빈 응답 → 스크립트 패널에서 수집");
-        segments = await scrapeTranscriptPanel().catch((e) => (log("패널 수집 실패", e.message), []));
+      cap = await fetchSegments(track)
+        .catch((e) => (log("timedtext 실패", e.message), { segments: [], reason: "http-error" }));
+      if (cap.reason !== "ok") {
+        log(`timedtext 실패(${cap.reason}) → 스크립트 패널에서 수집`);
+        panel = await scrapeTranscriptPanel()
+          .catch((e) => (log("패널 수집 실패", e.message), { segments: [], reason: "no-panel" }));
       }
     }
-    if (!segments.length) { startAsr(); return; }
+
+    const src = chooseSource(player, cap, panel);
+    if (src.kind === "asr") { startAsr(); return; }
+    if (src.kind === "fail") {
+      log("자막 수집 실패", src.reason);
+      showStatus(`오류: ${src.reason}`);
+      state.active = false;
+      syncBar();
+      return;
+    }
+    let segments = src.segments;
+
+    {
+      const v = $("video");
+      segments = normalizeSegments(segments, v && isFinite(v.duration) ? v.duration : null);
+    }
 
     state.perf.tSegs = performance.now() - state.perf.t0;
     seedRawLines(segments);        // I1: 이 시점부터 화면은 비지 않는다
     document.documentElement.classList.add("ytdual-on");
 
-    const TRANSLATE_CHUNK = 12;
-    const FAST_CHUNK = 8;
+    const TRANSLATE_CHUNK = 12;   // full 격자.       [수동 22.5초 / 자동 18.5초]
+    const FAST_CHUNK = 8;         // 재생 중 미리보기. [수동 4.4초 / 자동 5.9초]
     state.perf.segsPerChunk = TRANSLATE_CHUNK;
     const CTX_N = 8;
     const chunks = [];
@@ -657,13 +767,16 @@ async function start() {
         if (!picked) return;
         const { c, playing } = picked;
         const mode = playing && !previewed.has(c) ? "fast" : "full";
-        const segs = mode === "fast" ? c.segs.slice(0, FAST_CHUNK) : c.segs;
+        const win = mode === "fast"
+          ? fastWindow(segments, c, $("video")?.currentTime || 0, FAST_CHUNK)
+          : { from: c.i0, segs: c.segs };
+        const { from: base, segs } = win;
         pending.delete(c);
         const tReq = performance.now();
         try {
           const res = await requestTranslation(videoId, track.languageCode, segs, {
-            before: segments.slice(Math.max(0, c.i0 - CTX_N), c.i0).map((s) => s.text),
-            after: segments.slice(c.i0 + segs.length, c.i0 + segs.length + CTX_N).map((s) => s.text),
+            before: segments.slice(Math.max(0, base - CTX_N), base).map((s) => s.text),
+            after: segments.slice(base + segs.length, base + segs.length + CTX_N).map((s) => s.text),
           }, sig, mode);
           if (state.gen !== myGen || !state.active) return;   // I6
           state.perf.chunkMs.push(Math.round(performance.now() - tReq));
@@ -671,7 +784,11 @@ async function start() {
           if (mode === "fast") {
             applyFast(segs, res.t);                          // I2·I3·I5·I21·I22
             state.perf.tierCounts.fast++;
-            previewed.add(c);
+            const lastIdx = base + segs.length - 1;
+            for (let k = Math.floor(base / TRANSLATE_CHUNK);
+                 k <= Math.floor(lastIdx / TRANSLATE_CHUNK) && k < chunks.length; k++) {
+              previewed.add(chunks[k]);
+            }
             pending.add(c);   // full 로 승급. 안 되돌리면 거친 번역인 채로 영영 남는다
           } else {
             mergeTranslated(res.lines, c.t0, c.t1);          // I2·I3·I4·I5·I23
