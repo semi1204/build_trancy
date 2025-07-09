@@ -734,8 +734,8 @@ async function start() {
     seedRawLines(segments);        // I1: 이 시점부터 화면은 비지 않는다
     document.documentElement.classList.add("ytdual-on");
 
-    const TRANSLATE_CHUNK = 12;   // full 격자.       [수동 22.5초 / 자동 18.5초]
-    const FAST_CHUNK = 8;         // 재생 중 미리보기. [수동 4.4초 / 자동 5.9초]
+    const TRANSLATE_CHUNK = 12;   // full 격자.       [수동 7.1초 / 자동 7.5초]
+    const FAST_CHUNK = 8;         // 재생 중 미리보기. [수동 4.1초 / 자동 4.9초]
     state.perf.segsPerChunk = TRANSLATE_CHUNK;
     const CTX_N = 8;
     const chunks = [];

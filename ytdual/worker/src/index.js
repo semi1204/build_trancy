@@ -20,34 +20,18 @@ partial phrase it is, using the surrounding fragments to resolve meaning.
 Output ONLY: {"t":["...","..."]} — one translation per input, same order, same count.
 No markdown fences, no commentary.`;
 
-const SYSTEM = (target) => `You merge broken YouTube caption fragments into natural subtitle lines and translate them for a language learner.
+const SYSTEM = (target, n) => `Translate subtitle lines into natural ${target}.
 
-Work in two steps:
-1) MERGE: join fragments into complete sentences with proper punctuation.
-   Fragments are cut mid-sentence at random points — a fragment boundary
-   means nothing. Never end a line just because a fragment ended.
-2) SPLIT into subtitle lines:
-   - A sentence of up to ~14 words is ONE line. Never put two sentences in one line.
-   - A longer sentence becomes several lines of ~5-12 words, each split at a
-     clause boundary (comma, conjunction, relative clause) so every line is a
-     coherent phrase. Never end a line on a dangling subject, article, or
-     preposition ("... so I" is wrong; break before "so").
-   - A very short interjection ("Yeah.", "[sighs]") joins the adjacent line.
-   - A trailing conjunction or discourse marker ("So,", "And", "But") STARTS
-     the next line — it never ends a line.
+You will get ${n} numbered lines to translate, and optionally CONTEXT blocks.
+CONTEXT is background only — never translate or count it.
 
-Rules:
-- Lines starting with "CTX-" (preceding) or "CTX+" (following) are surrounding
-  context only. Use them so the translation connects naturally across chunk
-  boundaries, but NEVER output lines for them — indices cover only the
-  numbered fragments.
-- Use the surrounding context: resolve pronouns and dropped subjects so each line reads naturally on its own.
-- Never invent, omit, summarize, or reorder content.
-- "s" = index of the FIRST source fragment a line covers, "e" = index of the LAST.
-- Indices must be non-decreasing and must cover every fragment exactly once.
-- "o" = cleaned original text with proper punctuation and capitalization.
-- "t" = natural translation into ${target}. Translate meaning, not word-for-word. Keep proper nouns and technical terms.
-- Output ONLY: {"lines":[{"s":0,"e":1,"o":"...","t":"..."}]}
+- Translate meaning, not word-for-word. Keep proper nouns and technical terms.
+- Use the context so pronouns and dropped subjects read naturally.
+- A line may be cut mid-sentence. Translate it as the partial phrase it is;
+  do not complete it, do not borrow words from the next line.
+- Do not merge, split, reorder, add, or omit anything.
+
+Output ONLY: {"t":[...]} with exactly ${n} strings, in the same order.
 No markdown fences, no commentary.`;
 
 const CORS = {
@@ -71,32 +55,49 @@ async function sha1(str) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function fillUncovered(batch, out) {
-  const covered = new Uint8Array(batch.length);
-  for (const l of out) for (let i = l.s; i <= l.e; i++) covered[i] = 1;
-  let added = false;
-  for (let i = 0; i < batch.length; i++) {
-    if (covered[i]) continue;
-    out.push({
-      s: i, e: i,
-      start: batch[i].start, end: batch[i].end,
-      orig: batch[i].text, trans: "",
-    });
-    added = true;
+const MIN_GROUP_CHARS = 15;  // 이보다 짧은 묶음은 이웃에 붙인다 (토막 번역 방지)
+const GROUP_MAX_GAP = 1.2;   // 이보다 벌어지면 화면 전환·침묵으로 본다
+const GROUP_MAX_SECS = 8;    // 한 줄이 이보다 오래 머무르면 읽는 리듬이 깨진다
+const SENTENCE_END = /[.!?…。？！]["'”’)\]]?$/;
+const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+const joinText = (a, b) =>
+  CJK.test(a.slice(-1)) || CJK.test(b[0] ?? "") ? a + b : `${a} ${b}`;
+
+function groupSegments(segs) {
+  const out = [];
+  let cur = null;
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    if (!cur) { cur = { start: s.start, end: s.end, text: s.text, from: i, to: i }; continue; }
+    const joined = joinText(cur.text, s.text);
+    const tiny = cur.text.length < MIN_GROUP_CHARS;
+    const cap = tiny ? MAX_LINE_CHARS + 15 : MAX_LINE_CHARS;
+    const breakHere =
+      (SENTENCE_END.test(cur.text) && !tiny) ||    // 앞이 문장으로 끝났다
+      joined.length > cap ||                       // 자막 한 줄로 읽기엔 길다
+      s.start - cur.end > GROUP_MAX_GAP ||         // 침묵이 있었다
+      s.end - cur.start > GROUP_MAX_SECS;          // 너무 오래 붙잡는다
+    if (breakHere) { out.push(cur); cur = { start: s.start, end: s.end, text: s.text, from: i, to: i }; }
+    else { cur.text = joined; cur.end = s.end; cur.to = i; }
   }
-  if (added) out.sort((a, b) => a.s - b.s || a.e - b.e);
+  if (cur) out.push(cur);
   return out;
+}
+
+function buildPayload(lines, ctxB, ctxA) {
+  const parts = [];
+  if (ctxB.length) parts.push(`CONTEXT BEFORE:\n${ctxB.join("\n")}`);
+  if (ctxA.length) parts.push(`CONTEXT AFTER:\n${ctxA.join("\n")}`);
+  parts.push(`TRANSLATE THESE ${lines.length} LINES:\n${lines.map((l, i) => `${i}: ${l.text}`).join("\n")}`);
+  return parts.join("\n\n");
 }
 
 async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "full") {
   const fast = mode === "fast";
-  const numbered = batch.map((s, i) => `${i}: ${s.text}`).join("\n");
+  const units = fast ? batch : groupSegments(batch);
   const payload = fast
-    ? numbered
-    : ctxB.map((t) => `CTX-: ${t}`).join("\n") +
-      (ctxB.length ? "\n" : "") +
-      numbered +
-      (ctxA.length ? "\n" + ctxA.map((t) => `CTX+: ${t}`).join("\n") : "");
+    ? batch.map((s, i) => `${i}: ${s.text}`).join("\n")
+    : buildPayload(units, ctxB, ctxA);
 
   let lastUsage;
 
@@ -117,7 +118,7 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
           reasoning: { effort: fast ? "none" : REASONING },
           response_format: { type: "json_object" },
           messages: [
-            { role: "system", content: fast ? FAST_SYSTEM(target) : SYSTEM(target) },
+            { role: "system", content: fast ? FAST_SYSTEM(target) : SYSTEM(target, units.length) },
             { role: "user", content: payload },
           ],
         }),
@@ -144,45 +145,16 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
         };
       }
 
-      const out = [];
-
-      for (const ln of parsed.lines || []) {
-        const s = Math.max(0, Math.min(Number(ln.s) | 0, batch.length - 1));
-        const e = Math.max(s, Math.min(Number(ln.e) | 0, batch.length - 1));
-        const orig = String(ln.o ?? "").trim();
-        if (!orig) continue;
-        out.push({
-          s,
-          e,
-          start: batch[s].start,
-          end: batch[e].end,
-          orig,
-          trans: String(ln.t ?? "").trim(),
-        });
+      const t = parsed.t;
+      if (!Array.isArray(t) || t.length !== units.length) {
+        throw new Error(`full 길이 불일치 ${t?.length}/${units.length}`);
       }
-      fillUncovered(batch, out);
-      let i = 0;
-      while (i < out.length) {
-        let j = i;
-        while (j + 1 < out.length && out[j + 1].s === out[i].s && out[j + 1].e === out[i].e) j++;
-        if (j > i) {
-          const t0 = out[i].start, t1 = out[i].end;
-          const total = out.slice(i, j + 1).reduce((n, l) => n + l.orig.length, 0) || 1;
-          let acc = 0;
-          for (let k = i; k <= j; k++) {
-            out[k].start = t0 + ((t1 - t0) * acc) / total;
-            acc += out[k].orig.length;
-            out[k].end = t0 + ((t1 - t0) * acc) / total;
-          }
-        }
-        i = j + 1;
-      }
-      if (out.length) {
-        return {
-          lines: out.map(({ s, e, ...rest }) => rest),
-          ...(lastUsage ? { usage: lastUsage } : {}),
-        };
-      }
+      return {
+        lines: units.map((u, i) => ({
+          start: u.start, end: u.end, orig: u.text, trans: String(t[i] ?? "").trim(),
+        })),
+        ...(lastUsage ? { usage: lastUsage } : {}),
+      };
     } catch {
       if (attempt === attempts - 1) break;
       await sleep(500 * 2 ** attempt);
@@ -195,7 +167,7 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
     return { t: batch.map(() => ""), degraded: true, ...(lastUsage ? { usage: lastUsage } : {}) };
   }
   return {
-    lines: batch.map((s) => ({ start: s.start, end: s.end, orig: s.text, trans: "" })),
+    lines: units.map((u) => ({ start: u.start, end: u.end, orig: u.text, trans: "" })),
     degraded: true,
     ...(lastUsage ? { usage: lastUsage } : {}),
   };
@@ -456,7 +428,7 @@ async function handleSubtitle(request, env, ctx) {
   const fingerprint = await sha1(
     [...ctxB, "\u0002", ...segments.map((s) => s.text), "\u0002", ...ctxA].join("\u0001")
   );
-  const key = `sub:v8:${mode}:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;
+  const key = `sub:v9:${mode}:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;
 
   const hit = env.SUBS && (await env.SUBS.get(key, "json"));
   if (hit) return json(mode === "fast" ? { t: hit, cached: true } : { lines: hit, cached: true });
