@@ -1,24 +1,14 @@
 
 
-
 const LLM_MODEL = "gpt-4.1-mini";
 const DEFAULT_LLM_URL = "https://api.openai.com/v1/chat/completions";
-const REASONING = "low";     // full 등급 전용. fast 는 none (translateBatch 참조)
-const LLM_TIMEOUT_MS = 165000;   // full 1회 상한. 실측 최대 54.9초의 3배
-const FAST_TIMEOUT_MS = 36000;   // fast 1회 상한. 실측 p90 11.5초의 3배
-const LLM_ATTEMPTS = 3;          // full: 실패하면 그 구간이 원문으로 남으므로 끈질기게
-const FAST_ATTEMPTS = 2;         // fast: 안 되면 full 이 처리한다
+const REASONING = "low";
+const LLM_TIMEOUT_MS = 165000;
+const LLM_ATTEMPTS = 3;      // 실패하면 그 구간이 원문으로 남으므로 끈질기게
 const BATCH = 200;           // 컨텍스트 1.05M 이라 넉넉히. 문맥이 클수록 번역 품질↑
 const CONCURRENCY = 3;
 const MAX_SEGMENTS = 8000;
 const MAX_CARDS = 2000;
-
-const FAST_SYSTEM = (target) => `Translate each numbered subtitle fragment into natural ${target}.
-Keep the same numbering and the same number of items. Do not merge, split,
-reorder, or explain. A fragment may be cut mid-sentence — translate it as the
-partial phrase it is, using the surrounding fragments to resolve meaning.
-Output ONLY: {"t":["...","..."]} — one translation per input, same order, same count.
-No markdown fences, no commentary.`;
 
 const SYSTEM = (target, n) => `Translate subtitle lines into natural ${target}.
 
@@ -92,19 +82,15 @@ function buildPayload(lines, ctxB, ctxA) {
   return parts.join("\n\n");
 }
 
-async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "full") {
-  const fast = mode === "fast";
-  const units = fast ? batch : groupSegments(batch);
-  const payload = fast
-    ? batch.map((s, i) => `${i}: ${s.text}`).join("\n")
-    : buildPayload(units, ctxB, ctxA);
+async function translateBatch(env, batch, target, ctxB = [], ctxA = []) {
+  const units = groupSegments(batch);
+  const payload = buildPayload(units, ctxB, ctxA);
 
   let lastUsage;
 
-  const attempts = fast ? FAST_ATTEMPTS : LLM_ATTEMPTS;
-  for (let attempt = 0; attempt < attempts; attempt++) {
+  for (let attempt = 0; attempt < LLM_ATTEMPTS; attempt++) {
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), fast ? FAST_TIMEOUT_MS : LLM_TIMEOUT_MS);
+    const timer = setTimeout(() => ctl.abort(), LLM_TIMEOUT_MS);
     try {
       const res = await fetch(env.LLM_URL || DEFAULT_LLM_URL, {
         method: "POST",
@@ -115,10 +101,10 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
         },
         body: JSON.stringify({
           model: LLM_MODEL,
-          reasoning: { effort: fast ? "none" : REASONING },
+          reasoning: { effort: REASONING },
           response_format: { type: "json_object" },
           messages: [
-            { role: "system", content: fast ? FAST_SYSTEM(target) : SYSTEM(target, units.length) },
+            { role: "system", content: SYSTEM(target, units.length) },
             { role: "user", content: payload },
           ],
         }),
@@ -134,20 +120,9 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
       if (data.usage) lastUsage = data.usage;
       const parsed = JSON.parse(data.choices[0].message.content);
 
-      if (fast) {
-        const t = parsed.t;
-        if (!Array.isArray(t) || t.length !== batch.length) {
-          throw new Error(`fast 길이 불일치 ${t?.length}/${batch.length}`);
-        }
-        return {
-          t: t.map((x) => String(x ?? "").trim()),
-          ...(lastUsage ? { usage: lastUsage } : {}),
-        };
-      }
-
       const t = parsed.t;
       if (!Array.isArray(t) || t.length !== units.length) {
-        throw new Error(`full 길이 불일치 ${t?.length}/${units.length}`);
+        throw new Error(`길이 불일치 ${t?.length}/${units.length}`);
       }
       return {
         lines: units.map((u, i) => ({
@@ -156,16 +131,13 @@ async function translateBatch(env, batch, target, ctxB = [], ctxA = [], mode = "
         ...(lastUsage ? { usage: lastUsage } : {}),
       };
     } catch {
-      if (attempt === attempts - 1) break;
+      if (attempt === LLM_ATTEMPTS - 1) break;
       await sleep(500 * 2 ** attempt);
     } finally {
       clearTimeout(timer);
     }
   }
 
-  if (fast) {
-    return { t: batch.map(() => ""), degraded: true, ...(lastUsage ? { usage: lastUsage } : {}) };
-  }
   return {
     lines: units.map((u) => ({ start: u.start, end: u.end, orig: u.text, trans: "" })),
     degraded: true,
@@ -329,47 +301,16 @@ async function llmSplitLines(env, items) {
 }
 
 async function enforceShortLines(env, lines) {
-  const idx = lines.map((l, i) => (l.orig.length > MAX_LINE_CHARS ? i : -1)).filter((i) => i >= 0);
-  if (!idx.length) return lines;
-
-  const items = idx.map((i) => ({
-    o: lines[i].orig,
-    t: lines[i].trans,
-    k: Math.min(6, Math.ceil(lines[i].orig.length / 55)),
-  }));
-  const results = items.map(() => null);
-
-  const out = [];
-  lines.forEach((l, i) => {
-    const pos = idx.indexOf(i);
-    if (pos === -1) { out.push(l); return; }
-    let pieces =
-      results[pos] && Array.isArray(results[pos].parts) && results[pos].parts.length >= 2
-        ? results[pos].parts
-            .map((p) => ({ orig: String(p.o ?? "").trim(), trans: String(p.t ?? "").trim() }))
-            .filter((p) => p.orig)
-        : null;
-    if (pieces && pieces.some((p) => p.orig.length > MAX_LINE_CHARS + 15)) pieces = null;
-    if (!pieces) { out.push(...splitLine(l)); return; }   // 기계 분할 폴백
-    const dur = l.end - l.start;
-    const total = pieces.reduce((n, p) => n + p.orig.length, 0) || 1;
-    let acc = 0;
-    for (const p of pieces) {
-      const start = l.start + (dur * acc) / total;
-      acc += p.orig.length;
-      out.push({ start, end: l.start + (dur * acc) / total, orig: p.orig, trans: p.trans });
-    }
-  });
-  return out;
+  if (!lines.some((l) => l.orig.length > MAX_LINE_CHARS)) return lines;
+  return lines.flatMap(splitLine);
 }
 
-async function translateAll(env, segments, target, ctxB = [], ctxA = [], mode = "full") {
+async function translateAll(env, segments, target, ctxB = [], ctxA = []) {
   const batches = [];
   for (let i = 0; i < segments.length; i += BATCH) {
     batches.push(segments.slice(i, i + BATCH));
   }
 
-  const fast = mode === "fast";
   const results = new Array(batches.length);
   const usages = [];
   let cursor = 0, degraded = 0;
@@ -381,11 +322,10 @@ async function translateAll(env, segments, target, ctxB = [], ctxA = [], mode = 
         env, batches[my], target,
         my === 0 ? ctxB : [],
         my === batches.length - 1 ? ctxA : [],
-        mode
       );
       if (r.usage) usages.push(r.usage);      // 합이 "이 요청이 쓴 토큰"이다
       if (r.degraded) degraded++;
-      results[my] = fast ? r.t : r.lines;
+      results[my] = r.lines;
     }
   };
 
@@ -403,10 +343,11 @@ async function translateAll(env, segments, target, ctxB = [], ctxA = [], mode = 
         },
       }
     : undefined;
-  const merged = fast
-    ? { t: results.flat() }
-    : { lines: results.flat().sort((a, b) => a.start - b.start) };
-  return { ...merged, degraded, ...(usage ? { usage } : {}) };
+  return {
+    lines: results.flat().sort((a, b) => a.start - b.start),
+    degraded,
+    ...(usage ? { usage } : {}),
+  };
 }
 
 async function handleSubtitle(request, env, ctx) {
@@ -414,7 +355,6 @@ async function handleSubtitle(request, env, ctx) {
   try { body = await request.json(); } catch { return json({ error: "invalid json" }, 400); }
 
   const { videoId, lang = "", target = "Korean", segments, ctxBefore, ctxAfter } = body;
-  const mode = body.mode === "fast" ? "fast" : "full";
   if (!videoId || !Array.isArray(segments) || !segments.length) {
     return json({ error: "videoId 와 segments 가 필요합니다" }, 400);
   }
@@ -428,10 +368,10 @@ async function handleSubtitle(request, env, ctx) {
   const fingerprint = await sha1(
     [...ctxB, "\u0002", ...segments.map((s) => s.text), "\u0002", ...ctxA].join("\u0001")
   );
-  const key = `sub:v9:${mode}:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;
+  const key = `sub:v10:${videoId}:${lang}:${target}:${fingerprint.slice(0, 12)}`;
 
   const hit = env.SUBS && (await env.SUBS.get(key, "json"));
-  if (hit) return json(mode === "fast" ? { t: hit, cached: true } : { lines: hit, cached: true });
+  if (hit) return json({ lines: hit, cached: true });
 
   if (!env.OPENAI_API_KEY) return json({ error: "OPENAI_API_KEY 미설정" }, 500);
 
@@ -442,19 +382,9 @@ async function handleSubtitle(request, env, ctx) {
       end: Number(s.end) || Number(s.start) || 0,
       text: s.text.trim().slice(0, 400),
     }));
+  if (!clean.length) return json({ error: "빈 자막입니다" }, 400);
 
-  if (mode === "fast" && clean.length !== segments.length) {
-    return json({ error: "fast 는 빈 조각을 허용하지 않습니다" }, 400);
-  }
-
-  let { lines, t, degraded, usage } = await translateAll(env, clean, target, ctxB, ctxA, mode);
-
-  if (mode === "fast") {
-    if (!t?.length) return json({ error: "번역 실패" }, 502);
-    if (env.SUBS && !degraded) ctx.waitUntil(env.SUBS.put(key, JSON.stringify(t)));
-    return json({ t, cached: false, degraded: degraded > 0, ...(usage ? { usage } : {}) });
-  }
-
+  let { lines, degraded, usage } = await translateAll(env, clean, target, ctxB, ctxA);
   lines = await enforceShortLines(env, lines);   // 캐시에도 분할된 형태로 저장된다
   if (!lines.length) return json({ error: "번역 실패" }, 502);
 
