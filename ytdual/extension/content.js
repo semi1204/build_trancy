@@ -27,6 +27,7 @@ let state = {
   asr: null,      // 전사 모드 세션 (자막 트랙 없는 영상)
   gen: 0,         // start() 세대 번호. 같은 영상을 재시작해도 지난 세대 응답을 가려낸다 (I6)
   abort: null,
+  cleanups: [],
   perf: {
     t0: 0, tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0,
     chunkMs: [], segsPerChunk: 0, tokens: [],
@@ -95,12 +96,26 @@ function parseJson3Segments(data) {
 const MIN_SEG_SEC = 0.2;   // 겹침 제거 후에도 조각이 사라지지 않게 하는 하한
 const TAIL_SEG_SEC = 8;    // 끝을 알 수 없는 마지막 조각의 기본 길이 (패널 수집용)
 function normalizeSegments(segments, duration) {
+  const limit = Number.isFinite(duration) && duration > 0 ? duration : Infinity;
   const out = segments
     .filter((s) => Number.isFinite(s.start) && s.text)
+    .filter((s) => s.start < limit)
     .map((s) => ({ ...s, start: Math.max(0, s.start), end: Number(s.end) }))
     .sort((a, b) => a.start - b.start);
 
-  const limit = Number.isFinite(duration) && duration > 0 ? duration : Infinity;
+  for (let i = 0; i < out.length;) {
+    let j = i;
+    while (j + 1 < out.length && out[j + 1].start === out[i].start) j++;
+    if (j > i) {
+      const t0 = out[i].start;
+      const n = j - i + 1;
+      const room = Math.min(out[j + 1]?.start ?? Infinity, limit) - t0;
+      const step = (Number.isFinite(room) && room > 0 ? room : n * MIN_SEG_SEC) / n;
+      for (let k = i + 1; k <= j; k++) out[k].start = t0 + step * (k - i);
+    }
+    i = j + 1;
+  }
+
   for (let i = 0; i < out.length; i++) {
     const next = out[i + 1];
     let end = Number.isNaN(out[i].end) ? out[i].start : out[i].end;
@@ -108,7 +123,7 @@ function normalizeSegments(segments, duration) {
     end = Math.min(end, limit);
     if (!Number.isFinite(end)) end = out[i].start + TAIL_SEG_SEC;   // 뒤도 길이도 모를 때
     if (end <= out[i].start) {
-      const room = next ? next.start - out[i].start : MIN_SEG_SEC;
+      const room = Math.min(next ? next.start : Infinity, limit) - out[i].start;
       end = out[i].start + (room > 0 ? Math.min(MIN_SEG_SEC, room) : MIN_SEG_SEC);
     }
     out[i].end = end;
@@ -655,6 +670,8 @@ async function start() {
   state.active = true;
   const myGen = ++state.gen;                  // I6
   state.abort = new AbortController();
+  for (const fn of state.cleanups.splice(0)) { try { fn(); } catch {} }
+  const cleanups = state.cleanups;
   const sig = state.abort.signal;             // I8: 지역 캡처 (stop() 이 state.abort 를 비운다)
   state.perf = {
     t0: performance.now(), tPlayer: 0, tSegs: 0, tFirstPaint: 0, tFirstTrans: 0,
@@ -705,53 +722,91 @@ async function start() {
     document.documentElement.classList.add("ytdual-on");
 
     const TRANSLATE_CHUNK = 12;
+    const PRIORITY_SLICE = 4;     // 재생 지점을 덮는 몇 조각을 먼저 번역할지
     state.perf.segsPerChunk = TRANSLATE_CHUNK;
     const CTX_N = 8;
-    const chunks = [];
+
+    const mkJob = (i0, segs) =>
+      ({ i0, segs, t0: segs[0].start, t1: segs[segs.length - 1].end });
+
+    const pending = new Set();
     for (let i = 0; i < segments.length; i += TRANSLATE_CHUNK) {
-      const segs = segments.slice(i, i + TRANSLATE_CHUNK);
-      chunks.push({ i0: i, segs, t0: segs[0].start, t1: segs[segs.length - 1].end });
+      pending.add(mkJob(i, segments.slice(i, i + TRANSLATE_CHUNK)));
     }
-    const pending = new Set(chunks);
-    const nextChunk = () => {
-      const t = $("video")?.currentTime || 0;
+    let total = pending.size;
+
+    const playhead = () => $("video")?.currentTime || 0;
+    const isPlaying = (j, t) => t >= j.t0 - 5 && t <= j.t1;
+    const nextJob = () => {
+      const t = playhead();
       let best = null, bestScore = Infinity;
-      for (const c of pending) {
-        const s0 = c.segs[0].start, e0 = c.segs[c.segs.length - 1].end;
-        const sc = t >= s0 - 5 && t <= e0 ? -1        // 지금 재생 중인 청크 최우선
-          : s0 >= t ? s0 - t                          // 앞쪽은 가까운 순서
-          : 1e6 + (t - s0);                           // 지나간 쪽은 맨 뒤
-        if (sc < bestScore) { bestScore = sc; best = c; }
+      for (const j of pending) {
+        const sc = isPlaying(j, t) ? -1        // 지금 재생 중인 작업 최우선
+          : j.t0 >= t ? j.t0 - t               // 앞쪽은 가까운 순서
+          : 1e6 + (t - j.t0);                  // 지나간 쪽은 맨 뒤
+        if (sc < bestScore) { bestScore = sc; best = j; }
       }
-      return best;
+      return best && { j: best, playing: bestScore === -1 };
     };
 
+    const splitForPlayhead = (j) => {
+      if (j.segs.length <= PRIORITY_SLICE) return null;
+      let p = j.segs.findIndex((s) => s.end >= playhead());
+      if (p < 0) p = 0;
+      const head = mkJob(j.i0 + p, j.segs.slice(p, p + PRIORITY_SLICE));
+      for (const rest of [j.segs.slice(0, p), j.segs.slice(p + PRIORITY_SLICE)]) {
+        if (rest.length) { pending.add(mkJob(j.i0 + j.segs.indexOf(rest[0]), rest)); total++; }
+      }
+      return head;
+    };
+
+    const inflight = new Map();
+    const onSeek = () => {
+      const t = playhead();
+      for (const [j, ctl] of inflight) if (!isPlaying(j, t)) ctl.abort();
+    };
+    $("video")?.addEventListener("seeked", onSeek);
+    cleanups.push(() => $("video")?.removeEventListener("seeked", onSeek));
+
     let done = 0, failed = 0;
-    const retried = new Set();     // 청크당 실패 재큐 1회 한정 (I5)
+    const retried = new Set();     // 작업당 실패 재큐 1회 한정 (I5)
     const runner = async () => {
       for (;;) {
         if (state.gen !== myGen || !state.active) return;   // I6
-        const c = nextChunk();
-        if (!c) return;
-        pending.delete(c);
+        const picked = nextJob();
+        if (!picked) return;
+        let { j, playing } = picked;
+        pending.delete(j);
+        if (playing) {
+          const head = splitForPlayhead(j);
+          if (head) j = head;
+        }
+        const ctl = new AbortController();
+        const onAbort = () => ctl.abort();
+        sig.addEventListener("abort", onAbort);
+        inflight.set(j, ctl);
         const tReq = performance.now();
         try {
-          const res = await requestTranslation(videoId, track.languageCode, c.segs, {
-            before: segments.slice(Math.max(0, c.i0 - CTX_N), c.i0).map((s) => s.text),
-            after: segments.slice(c.i0 + c.segs.length, c.i0 + c.segs.length + CTX_N).map((s) => s.text),
-          }, sig);
+          const res = await requestTranslation(videoId, track.languageCode, j.segs, {
+            before: segments.slice(Math.max(0, j.i0 - CTX_N), j.i0).map((s) => s.text),
+            after: segments.slice(j.i0 + j.segs.length, j.i0 + j.segs.length + CTX_N).map((s) => s.text),
+          }, ctl.signal);
           if (state.gen !== myGen || !state.active) return;   // I6
           state.perf.chunkMs.push(Math.round(performance.now() - tReq));
           state.perf.tokens.push(res.usage?.completion_tokens ?? null);
-          mergeTranslated(res.lines, c.t0, c.t1);            // I2·I3·I4·I5·I23
+          mergeTranslated(res.lines, j.t0, j.t1);            // I2·I4·I5·I23
           done++;
           if (!state.perf.tFirstTrans) state.perf.tFirstTrans = performance.now() - state.perf.t0;
-          log(`번역 ${done}/${chunks.length} 청크 (${state.lines.length}줄)`);
+          log(`번역 ${done}/${total} (${state.lines.length}줄)`);
         } catch (e) {
           if (sig.aborted || state.gen !== myGen) return;     // 세션 종료는 실패가 아니다
-          if (!retried.has(c)) { retried.add(c); pending.add(c); continue; }
+          if (ctl.signal.aborted) { pending.add(j); continue; }
+          if (!retried.has(j)) { retried.add(j); pending.add(j); continue; }
           failed++;
-          log(`번역 청크 실패 (${failed}번째)`, e.message);
+          log(`번역 작업 실패 (${failed}번째)`, e.message);
+        } finally {
+          inflight.delete(j);
+          sig.removeEventListener("abort", onAbort);
         }
       }
     };
@@ -759,13 +814,13 @@ async function start() {
     await Promise.all(Array.from({ length: RUNNERS }, runner));
     if (state.gen !== myGen || !state.active) return;   // I6
     if (!done) throw new Error("번역 실패");             // lines 는 raw 로 항상 차 있다 (I1)
-    if (failed) toast(`번역 ${failed}개 청크 실패`);
+    if (failed) toast(`번역 ${failed}개 구간 실패`);
     const p = state.perf;
     log(`준비 완료: ${state.lines.length}줄`, {
       tPlayer: Math.round(p.tPlayer), tSegs: Math.round(p.tSegs),
       tFirstPaint: Math.round(p.tFirstPaint), tFirstTrans: Math.round(p.tFirstTrans),
       chunkMedian: p.chunkMs.slice().sort((a, b) => a - b)[p.chunkMs.length >> 1],
-      tAllDone: Math.round(performance.now() - p.t0), chunks: chunks.length, failed,
+      tAllDone: Math.round(performance.now() - p.t0), jobs: total, failed,
       segsPerChunk: p.segsPerChunk,
       tokMedian: p.tokens.filter((t) => t != null).sort((a, b) => a - b)[p.tokens.length >> 1] ?? null,
     });
@@ -781,6 +836,7 @@ function stop({ keepBox = false } = {}) {
   stopAsr();
   if (state.rafId) cancelAnimationFrame(state.rafId);
   document.documentElement.classList.remove("ytdual-on");
+  for (const fn of state.cleanups.splice(0)) { try { fn(); } catch {} }
   state.abort?.abort();   // I7: 진행 중인 요청을 실제로 끊는다
   state.gen++;            // I6: 이 세대의 남은 응답을 무효화
   Object.assign(state, { rafId: null, lines: [], idx: -1, loop: false, active: false, abort: null });
