@@ -142,8 +142,7 @@ function pickTrack(player) {
   const tracks = renderer?.captionTracks || [];
   if (!tracks.length) return null;
 
-  const isTranslated = (t) => !!t.translatedLanguage || String(t.vssId || "").startsWith(".");
-  const pool = tracks.filter((t) => !isTranslated(t));
+  const pool = tracks.filter((t) => !t.translatedLanguage);
   const cands = pool.length ? pool : tracks;
 
   const audioDefault = renderer?.audioTracks?.[0]?.defaultCaptionTrackIndex;
@@ -155,7 +154,8 @@ function pickTrack(player) {
     null;
 
   const score = (t) =>
-    (sameLang(t.languageCode, origin) ? 4 : 0) +
+    (sameLang(t.languageCode, origin) ? 8 : 0) +
+    (t.trackName ? 0 : 4) +
     (t.kind === "asr" ? 0 : 2) +
     (sameLang(t.languageCode, cfg.prefer) ? 1 : 0);
 
