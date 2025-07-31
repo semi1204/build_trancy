@@ -45,10 +45,11 @@ async function sha1(str) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const MIN_GROUP_CHARS = 15;  // 이보다 짧은 묶음은 이웃에 붙인다 (토막 번역 방지)
+const MIN_GROUP_CHARS = 15;  // 이보다 짧은 "미완결" 조각은 이웃에 붙인다
 const GROUP_MAX_GAP = 1.2;   // 이보다 벌어지면 화면 전환·침묵으로 본다
 const GROUP_MAX_SECS = 8;    // 한 줄이 이보다 오래 머무르면 읽는 리듬이 깨진다
 const SENTENCE_END = /[.!?…。？！]["'”’)\]]?$/;
+const CUE_ONLY = /^[[(（【][^\]）】]*[\])）】]$/;
 const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 const joinText = (a, b) =>
   CJK.test(a.slice(-1)) || CJK.test(b[0] ?? "") ? a + b : `${a} ${b}`;
@@ -60,10 +61,11 @@ function groupSegments(segs) {
     const s = segs[i];
     if (!cur) { cur = { start: s.start, end: s.end, text: s.text, from: i, to: i }; continue; }
     const joined = joinText(cur.text, s.text);
-    const tiny = cur.text.length < MIN_GROUP_CHARS;
+    const complete = SENTENCE_END.test(cur.text) || CUE_ONLY.test(cur.text) || CUE_ONLY.test(s.text);
+    const tiny = !complete && cur.text.length < MIN_GROUP_CHARS;
     const cap = tiny ? MAX_LINE_CHARS + 15 : MAX_LINE_CHARS;
     const breakHere =
-      (SENTENCE_END.test(cur.text) && !tiny) ||    // 앞이 문장으로 끝났다
+      complete ||                                  // 앞이 문장이나 지문으로 끝났다
       joined.length > cap ||                       // 자막 한 줄로 읽기엔 길다
       s.start - cur.end > GROUP_MAX_GAP ||         // 침묵이 있었다
       s.end - cur.start > GROUP_MAX_SECS;          // 너무 오래 붙잡는다

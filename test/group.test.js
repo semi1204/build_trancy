@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { loadWorker } from "./worker-harness.js";
+import { loadContent } from "./harness.js";
 import { loadRealFixtures, skipReason } from "./real-fixtures.js";
 
 const w = loadWorker();
+const y = loadContent();
 const FIXTURES = loadRealFixtures();
 const skip = skipReason(FIXTURES);
+
+const norm = (fx) => y.normalizeSegments(fx.segments, fx.durationSeconds);
 
 function chunksOf(segments, size = 12) {
   const out = [];
@@ -176,4 +180,57 @@ test("문맥이 없으면 블록 자체를 넣지 않는다", () => {
   const p = w.buildPayload([{ text: "only" }], [], []);
   assert.equal(p.includes("CONTEXT"), false);
   assert.match(p, /^TRANSLATE THESE 1 LINES:\n0: only$/);
+});
+
+test("★ 짧아도 완결된 문장은 혼자 둔다", () => {
+  const g = w.groupSegments([
+    { start: 0, end: 1, text: "Good morning." },
+    { start: 1, end: 4, text: "Welcome to Google I/O. We want to get our best" },
+  ]);
+  assert.equal(g.length, 2, "완결된 짧은 문장이 다음 줄에 흡수됐다");
+  assert.equal(g[0].text, "Good morning.");
+});
+
+test("★ 지문([MUSIC PLAYING] 등)은 그 자체로 한 줄이다", () => {
+  const g = w.groupSegments([
+    { start: 0, end: 1, text: "[MUSIC PLAYING]" },
+    { start: 1, end: 2, text: "[APPLAUSE AND CHEERING]" },
+    { start: 2, end: 4, text: "SUNDAR PICHAI: Hello, everyone." },
+  ]);
+  assert.deepEqual([...g].map((x) => x.text),
+    ["[MUSIC PLAYING]", "[APPLAUSE AND CHEERING]", "SUNDAR PICHAI: Hello, everyone."]);
+});
+
+test("한국어·일본어 지문도 마찬가지", () => {
+  const g = w.groupSegments([
+    { start: 0, end: 1, text: "[음악]" },
+    { start: 1, end: 3, text: "여기 짧은 영화 대본이 하나 있습니다." },
+  ]);
+  assert.equal(g.length, 2);
+  assert.equal(g[0].text, "[음악]");
+});
+
+test("잘린 짧은 조각은 여전히 이웃에 붙는다 — 토막 번역 방지", () => {
+  const g = w.groupSegments([
+    { start: 0, end: 1, text: "Bien," },
+    { start: 1, end: 4, text: "esa idea proviene directamente del titulo de un articulo" },
+  ]);
+  assert.equal(g.length, 1);
+  assert.match(g[0].text, /^Bien, esa idea/);
+});
+
+test("★ 묶기가 문장 경계를 넘어 합치지 않는다 — 실 자막 전체", { skip }, () => {
+  const bad = [];
+  for (const fx of FIXTURES) {
+    for (const batch of chunksOf(norm(fx))) {
+      for (const g of w.groupSegments(batch)) {
+        if (g.from === g.to) continue;
+        const parts = batch.slice(g.from, g.to + 1);
+        const merged = parts.slice(0, -1).find((s) =>
+          /[.!?…。？！]["'”’)\]]?$/.test(s.text) || /^[[(（【][^\]）】]*[\])）】]$/.test(s.text));
+        if (merged) bad.push(`${fx.id}: "${merged.text.slice(0, 40)}" 뒤에서 안 끊었다`);
+      }
+    }
+  }
+  assert.deepEqual(bad.slice(0, 5), [], `문장 경계를 넘은 묶음 ${bad.length}개`);
 });
