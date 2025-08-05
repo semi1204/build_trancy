@@ -597,6 +597,43 @@ function mergeTranslated(lines, t0, t1) {
   state.idx = -2;
 }
 
+
+function makeJob(i0, segs) {
+  return { i0, segs, t0: segs[0].start, t1: segs[segs.length - 1].end };
+}
+
+function makeJobs(segments, size) {
+  const jobs = [];
+  for (let i = 0; i < segments.length; i += size) jobs.push(makeJob(i, segments.slice(i, i + size)));
+  return jobs;
+}
+
+function isPlayingJob(j, t) {
+  return t >= j.t0 - 5 && t <= j.t1;
+}
+
+function pickJob(pending, t) {
+  let best = null, bestScore = Infinity;
+  for (const j of pending) {
+    const sc = isPlayingJob(j, t) ? -1     // 지금 재생 중인 작업 최우선
+      : j.t0 >= t ? j.t0 - t               // 앞쪽은 가까운 순서
+      : 1e6 + (t - j.t0);                  // 지나간 쪽은 맨 뒤
+    if (sc < bestScore) { bestScore = sc; best = j; }
+  }
+  return best && { job: best, playing: bestScore === -1 };
+}
+
+function splitJobAt(job, t, size) {
+  if (job.segs.length <= size) return { head: job, rest: [] };
+  let p = job.segs.findIndex((s) => s.end >= t);
+  if (p < 0) p = 0;
+  const head = makeJob(job.i0 + p, job.segs.slice(p, p + size));
+  const rest = [];
+  if (p > 0) rest.push(makeJob(job.i0, job.segs.slice(0, p)));
+  if (p + size < job.segs.length) rest.push(makeJob(job.i0 + p + size, job.segs.slice(p + size)));
+  return { head, rest };
+}
+
 function findLine(t) {
   const L = state.lines;
   let lo = 0, hi = L.length - 1, best = -1;
@@ -726,44 +763,14 @@ async function start() {
     state.perf.segsPerChunk = TRANSLATE_CHUNK;
     const CTX_N = 8;
 
-    const mkJob = (i0, segs) =>
-      ({ i0, segs, t0: segs[0].start, t1: segs[segs.length - 1].end });
-
-    const pending = new Set();
-    for (let i = 0; i < segments.length; i += TRANSLATE_CHUNK) {
-      pending.add(mkJob(i, segments.slice(i, i + TRANSLATE_CHUNK)));
-    }
+    const pending = new Set(makeJobs(segments, TRANSLATE_CHUNK));
     let total = pending.size;
-
     const playhead = () => $("video")?.currentTime || 0;
-    const isPlaying = (j, t) => t >= j.t0 - 5 && t <= j.t1;
-    const nextJob = () => {
-      const t = playhead();
-      let best = null, bestScore = Infinity;
-      for (const j of pending) {
-        const sc = isPlaying(j, t) ? -1        // 지금 재생 중인 작업 최우선
-          : j.t0 >= t ? j.t0 - t               // 앞쪽은 가까운 순서
-          : 1e6 + (t - j.t0);                  // 지나간 쪽은 맨 뒤
-        if (sc < bestScore) { bestScore = sc; best = j; }
-      }
-      return best && { j: best, playing: bestScore === -1 };
-    };
-
-    const splitForPlayhead = (j) => {
-      if (j.segs.length <= PRIORITY_SLICE) return null;
-      let p = j.segs.findIndex((s) => s.end >= playhead());
-      if (p < 0) p = 0;
-      const head = mkJob(j.i0 + p, j.segs.slice(p, p + PRIORITY_SLICE));
-      for (const rest of [j.segs.slice(0, p), j.segs.slice(p + PRIORITY_SLICE)]) {
-        if (rest.length) { pending.add(mkJob(j.i0 + j.segs.indexOf(rest[0]), rest)); total++; }
-      }
-      return head;
-    };
 
     const inflight = new Map();
     const onSeek = () => {
       const t = playhead();
-      for (const [j, ctl] of inflight) if (!isPlaying(j, t)) ctl.abort();
+      for (const [j, ctl] of inflight) if (!isPlayingJob(j, t)) ctl.abort();
     };
     $("video")?.addEventListener("seeked", onSeek);
     cleanups.push(() => $("video")?.removeEventListener("seeked", onSeek));
@@ -773,13 +780,14 @@ async function start() {
     const runner = async () => {
       for (;;) {
         if (state.gen !== myGen || !state.active) return;   // I6
-        const picked = nextJob();
+        const picked = pickJob(pending, playhead());
         if (!picked) return;
-        let { j, playing } = picked;
+        let j = picked.job;
         pending.delete(j);
-        if (playing) {
-          const head = splitForPlayhead(j);
-          if (head) j = head;
+        if (picked.playing) {
+          const { head, rest } = splitJobAt(j, playhead(), PRIORITY_SLICE);
+          for (const r of rest) { pending.add(r); total++; }
+          j = head;
         }
         const ctl = new AbortController();
         const onAbort = () => ctl.abort();
