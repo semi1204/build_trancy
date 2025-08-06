@@ -602,9 +602,25 @@ function makeJob(i0, segs) {
   return { i0, segs, t0: segs[0].start, t1: segs[segs.length - 1].end };
 }
 
+const JOB_SENTENCE_END = /[.!?…。？！]["'”’)\]]?$/;
+
 function makeJobs(segments, size) {
   const jobs = [];
-  for (let i = 0; i < segments.length; i += size) jobs.push(makeJob(i, segments.slice(i, i + size)));
+  const near = Math.max(1, Math.round(size * 0.4));
+  let i = 0;
+  while (i < segments.length) {
+    let end = Math.min(i + size, segments.length);
+    if (end < segments.length) {
+      for (let d = 0; d <= near; d++) {
+        const cands = d === 0 ? [i + size] : [i + size - d, i + size + d];
+        const hit = cands.find((c) =>
+          c > i && c <= segments.length && JOB_SENTENCE_END.test(segments[c - 1].text));
+        if (hit) { end = hit; break; }
+      }
+    }
+    jobs.push(makeJob(i, segments.slice(i, end)));
+    i = end;
+  }
   return jobs;
 }
 

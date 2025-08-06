@@ -47,30 +47,48 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const MIN_GROUP_CHARS = 15;  // 이보다 짧은 "미완결" 조각은 이웃에 붙인다
 const GROUP_MAX_GAP = 1.2;   // 이보다 벌어지면 화면 전환·침묵으로 본다
-const GROUP_MAX_SECS = 8;    // 한 줄이 이보다 오래 머무르면 읽는 리듬이 깨진다
+const MIN_UNIT_SECS = 1.5;   // 이보다 짧게 스쳐 지나가면 읽을 수 없다
 const SENTENCE_END = /[.!?…。？！]["'”’)\]]?$/;
+const SENTENCE_SPLIT = /(?<=[.!?…。？！]["'”’)\]]?)\s+/;
 const CUE_ONLY = /^[[(（【][^\]）】]*[\])）】]$/;
 const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 const joinText = (a, b) =>
   CJK.test(a.slice(-1)) || CJK.test(b[0] ?? "") ? a + b : `${a} ${b}`;
 
+function splitBySentence(segs) {
+  const out = [];
+  for (const s of segs) {
+    const parts = String(s.text).split(SENTENCE_SPLIT).map((x) => x.trim()).filter(Boolean);
+    if (parts.length <= 1) { out.push({ start: s.start, end: s.end, text: s.text }); continue; }
+    const total = parts.reduce((n, p) => n + p.length, 0) || 1;
+    const dur = s.end - s.start;
+    let acc = 0;
+    for (const p of parts) {
+      const start = s.start + (dur * acc) / total;
+      acc += p.length;
+      out.push({ start, end: s.start + (dur * acc) / total, text: p });
+    }
+  }
+  return out;
+}
+
 function groupSegments(segs) {
+  const pieces = splitBySentence(segs);
   const out = [];
   let cur = null;
-  for (let i = 0; i < segs.length; i++) {
-    const s = segs[i];
-    if (!cur) { cur = { start: s.start, end: s.end, text: s.text, from: i, to: i }; continue; }
+  for (const s of pieces) {
+    if (!cur) { cur = { start: s.start, end: s.end, text: s.text }; continue; }
     const joined = joinText(cur.text, s.text);
     const complete = SENTENCE_END.test(cur.text) || CUE_ONLY.test(cur.text) || CUE_ONLY.test(s.text);
     const tiny = !complete && cur.text.length < MIN_GROUP_CHARS;
     const cap = tiny ? MAX_LINE_CHARS + 15 : MAX_LINE_CHARS;
+    const longEnough = cur.end - cur.start >= MIN_UNIT_SECS;
     const breakHere =
-      complete ||                                  // 앞이 문장이나 지문으로 끝났다
+      (complete && longEnough) ||                  // 문장으로 끝났고 읽을 만큼 머물렀다
       joined.length > cap ||                       // 자막 한 줄로 읽기엔 길다
-      s.start - cur.end > GROUP_MAX_GAP ||         // 침묵이 있었다
-      s.end - cur.start > GROUP_MAX_SECS;          // 너무 오래 붙잡는다
-    if (breakHere) { out.push(cur); cur = { start: s.start, end: s.end, text: s.text, from: i, to: i }; }
-    else { cur.text = joined; cur.end = s.end; cur.to = i; }
+      s.start - cur.end > GROUP_MAX_GAP;           // 침묵이 있었다
+    if (breakHere) { out.push(cur); cur = { start: s.start, end: s.end, text: s.text }; }
+    else { cur.text = joined; cur.end = s.end; }
   }
   if (cur) out.push(cur);
   return out;
