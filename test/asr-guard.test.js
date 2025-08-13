@@ -66,3 +66,66 @@ test("startAsr 호출부는 한 곳뿐이다 — 우회 경로가 생기면 이 
   const hits = src.match(/\bstartAsr\s*\(/g) || [];
   assert.equal(hits.length, 2, `startAsr( 가 ${hits.length}회 — 정의 1 + 호출 1 이어야 한다`);
 });
+
+function player(tracks, videoDetails = {}, audioTracks) {
+  return {
+    videoDetails,
+    captions: {
+      playerCaptionsTracklistRenderer: {
+        captionTracks: tracks,
+        ...(audioTracks ? { audioTracks } : {}),
+      },
+    },
+  };
+}
+
+const VBMU = {
+  audioTracks: [{ defaultCaptionTrackIndex: 1 }],
+  tracks: [
+    { vssId: "a.en", languageCode: "en", kind: "asr", trackName: "", baseUrl: "u" },
+    { vssId: ".en-US._5Vp3ULVrJE", languageCode: "en-US", trackName: "Twitch Chat", baseUrl: "u" },
+  ],
+};
+
+test("★ 패널이 보여줄 트랙을 유튜브 기본값으로 계산한다", () => {
+  const p = player(VBMU.tracks, {}, VBMU.audioTracks);
+  assert.equal(y.panelTrack(p).trackName, "Twitch Chat", "기본 트랙을 잘못 짚었다");
+});
+
+test("기본 인덱스가 없으면 첫 트랙", () => {
+  assert.equal(y.panelTrack(player(VBMU.tracks)).vssId, "a.en");
+});
+
+test("트랙이 없으면 null", () => {
+  assert.equal(y.panelTrack(player([])), null);
+  assert.equal(y.panelTrack(null), null);
+});
+
+test("★ 패널이 다른 트랙을 보여주면 그 내용을 자막으로 받지 않는다", () => {
+  const chat = { segments: [{ start: 0, end: 2, text: "RoboChris_: we back rantos9: is it back?" }], reason: "ok" };
+  const d = choose(player(VBMU.tracks, {}, VBMU.audioTracks), fail("empty-body"),
+    { segments: [], reason: "panel-other-track" });
+  assert.equal(d.kind, "fail", "다른 트랙 내용을 자막으로 받았다");
+  assert.match(d.reason, /채팅|다른 트랙/, "이유가 사용자에게 도움이 안 된다");
+  assert.notEqual(chat.segments[0].text, d.segments?.[0]?.text);
+});
+
+test("패널이 고른 트랙과 같으면 정상적으로 쓴다", () => {
+  const one = [{ vssId: ".en", languageCode: "en", trackName: "", baseUrl: "u" }];
+  const p = player(one);
+  assert.equal(y.panelTrack(p), p.captions.playerCaptionsTracklistRenderer.captionTracks[0]);
+  const d = choose(p, fail("empty-body"), ok(5));
+  assert.equal(d.kind, "captions");
+  assert.equal(d.reason, "panel");
+});
+
+test("★ 패널 폴백은 panelTrack 이 고른 트랙과 같을 때만 시도된다 (호출부 검사)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const src = readFileSync(fileURLToPath(new URL("../ytdual/extension/content.js", import.meta.url)), "utf8");
+  const call = src.indexOf("await scrapeTranscriptPanel()");   // 정의부 말고 호출부
+  assert.ok(call > 0, "패널 호출부를 못 찾았다");
+  const before = src.slice(Math.max(0, call - 600), call);
+  assert.match(before, /panelTrack\(player\)\s*!==\s*track/,
+    "패널을 트랙 확인 없이 긁는다 — 다른 트랙 자막이 올 수 있다");
+});

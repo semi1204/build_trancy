@@ -1,6 +1,6 @@
 
 const DEFAULTS = {
-  endpoint: "https://sub.example.workers.dev",
+  endpoint: "http://127.0.0.1:8787",
   target: "Korean",
   prefer: "en",
   fontSize: 22,
@@ -36,6 +36,17 @@ let state = {
 
 const $ = (s, r = document) => r.querySelector(s);
 const log = (...a) => console.log("[YT Dual]", ...a);
+
+function make(tag, props = {}, kids = []) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "text") n.textContent = v;
+    else if (k === "on") for (const [ev, fn] of Object.entries(v)) n.addEventListener(ev, fn);
+    else n.setAttribute(k, v);
+  }
+  for (const c of kids) n.append(c);
+  return n;
+}
 
 async function loadConfig() {
   const stored = await browser.storage.local.get(Object.keys(DEFAULTS));
@@ -162,6 +173,14 @@ function pickTrack(player) {
   return cands.slice().sort((a, b) => score(b) - score(a))[0];
 }
 
+function panelTrack(player) {
+  const r = player?.captions?.playerCaptionsTracklistRenderer;
+  const tracks = r?.captionTracks || [];
+  if (!tracks.length) return null;
+  const i = r?.audioTracks?.[0]?.defaultCaptionTrackIndex;
+  return Number.isInteger(i) ? (tracks[i] ?? null) : tracks[0];
+}
+
 async function fetchSegments(track) {
   let res;
   try {
@@ -239,6 +258,13 @@ function chooseSource(player, cap, panel) {
   if (panel.reason === "ok") return { kind: "captions", segments: panel.segments, reason: "panel" };
   if (!tracks.length) return { kind: "asr", reason: "no-track" };
 
+  if (panel.reason === "panel-other-track") {
+    return {
+      kind: "fail",
+      reason: "유튜브가 이 영상의 자막 직접 내려받기를 막고 있고, " +
+        "스크립트 패널은 다른 트랙을 보여줍니다 (이 영상은 채팅 로그가 기본 자막입니다)",
+    };
+  }
   return {
     kind: "fail",
     reason: `자막 트랙은 있는데 수집에 실패했습니다 (timedtext: ${cap.reason}, 패널: ${panel.reason})`,
@@ -246,6 +272,36 @@ function chooseSource(player, cap, panel) {
 }
 
 const REQUEST_TIMEOUT_MS = 510000;   // I12: 워커 최대 소요(498초)보다 크게
+
+const inExtension = () => !!globalThis.browser?.runtime?.id;
+
+async function apiPost(path, body, signal = null) {
+  if (!inExtension()) {
+    const res = await fetch(`${cfg.endpoint}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal,
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(`서버 ${res.status} ${detail.slice(0, 120)}`);
+    }
+    return res.json();
+  }
+
+  const sent = browser.runtime.sendMessage({ type: "ytdual-fetch", path, body });
+  const r = await (signal
+    ? Promise.race([sent, new Promise((_, rej) => {
+        if (signal.aborted) return rej(new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort",
+          () => rej(new DOMException("Aborted", "AbortError")), { once: true });
+      })])
+    : sent);
+  if (!r) throw new Error("background 무응답");
+  if (!r.ok) throw new Error(r.error ? `요청 실패 ${r.error}` : `서버 ${r.status}`);
+  return r.data;
+}
 
 async function requestTranslation(videoId, lang, segments, ctx = {}, signal = null) {
   const ctl = new AbortController();
@@ -261,25 +317,15 @@ async function requestTranslation(videoId, lang, segments, ctx = {}, signal = nu
   };
 
   try {
-    const res = await fetch(`${cfg.endpoint}/api/subtitle`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: ctl.signal,
-      body: JSON.stringify({
-        videoId,
-        lang,
-        target: cfg.target,
-        segments,
-        ctxBefore: ctx.before || [],   // 청크 경계에서도 번역이 이어지게
-        ctxAfter: ctx.after || [],
-      }),
-    });
-    if (!res.ok) {
-      const detail = await res.text().catch(() => "");
-      throw new Error(`서버 ${res.status} ${detail.slice(0, 120)}`);
-    }
-    const payload = await res.json();
-    const lines = payload.lines;
+    const payload = await apiPost("/api/subtitle", {
+      videoId,
+      lang,
+      target: cfg.target,
+      segments,
+      ctxBefore: ctx.before || [],   // 청크 경계에서도 번역이 이어지게
+      ctxAfter: ctx.after || [],
+    }, ctl.signal);
+    const lines = payload?.lines;
     if (!Array.isArray(lines) || !lines.length) throw new Error("빈 응답");
     return { lines, usage: payload.usage };
   } finally {
@@ -412,12 +458,7 @@ async function flushQueue() {
   const batch = state.queue.splice(0, state.queue.length);
 
   try {
-    const res = await fetch(`${cfg.endpoint}/api/cards`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ uid: cfg.uid, cards: batch }),
-    });
-    if (!res.ok) throw new Error(String(res.status));
+    await apiPost("/api/cards", { uid: cfg.uid, cards: batch });
   } catch (e) {
     state.queue.unshift(...batch);   // 실패하면 되돌려서 다음에 재시도
     log("카드 전송 실패, 큐에 보관", e.message);
@@ -467,24 +508,18 @@ async function openWordPop(wEl) {
   const video = $("video");
   if (video && !video.paused) { video.pause(); popResume = true; }   // 읽는 동안 정지
 
-  popEl = document.createElement("div");
-  popEl.id = "ytdual-pop";
-  popEl.innerHTML = `
-    <div id="ytdual-pop-word"></div>
-    <div id="ytdual-pop-meaning">⏳ 뜻 찾는 중…</div>
-    <div id="ytdual-pop-base"></div>
-    <div id="ytdual-pop-actions">
-      <button id="ytdual-pop-save">문장과 함께 저장</button>
-      <button id="ytdual-pop-close">닫기</button>
-    </div>`;
-  popEl.querySelector("#ytdual-pop-word").textContent = word;
-  popEl.addEventListener("click", (e) => e.stopPropagation());
-  popEl.querySelector("#ytdual-pop-save").addEventListener("click", () => {
-    saveCard(word);
-    wEl.classList.add("saved");
-    closeWordPop();
-  });
-  popEl.querySelector("#ytdual-pop-close").addEventListener("click", closeWordPop);
+  popEl = make("div", { id: "ytdual-pop", on: { click: (e) => e.stopPropagation() } }, [
+    make("div", { id: "ytdual-pop-word", text: word }),
+    make("div", { id: "ytdual-pop-meaning", text: "⏳ 뜻 찾는 중…" }),
+    make("div", { id: "ytdual-pop-base" }),
+    make("div", { id: "ytdual-pop-actions" }, [
+      make("button", {
+        id: "ytdual-pop-save", text: "문장과 함께 저장",
+        on: { click: () => { saveCard(word); wEl.classList.add("saved"); closeWordPop(); } },
+      }),
+      make("button", { id: "ytdual-pop-close", text: "닫기", on: { click: closeWordPop } }),
+    ]),
+  ]);
   document.body.appendChild(popEl);
 
   const place = () => {
@@ -496,13 +531,7 @@ async function openWordPop(wEl) {
   place();
 
   try {
-    const res = await fetch(`${cfg.endpoint}/api/word`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ word, sentence, target: cfg.target }),
-    });
-    if (!res.ok) throw new Error(String(res.status));
-    const d = await res.json();
+    const d = await apiPost("/api/word", { word, sentence, target: cfg.target });
     if (!popEl) return;                    // 그 사이에 닫힘
     popEl.querySelector("#ytdual-pop-meaning").textContent = d.meaning || "—";
     popEl.querySelector("#ytdual-pop-base").textContent = d.base || "";
@@ -544,9 +573,10 @@ function applyColors() {
 function ensureOverlay() {
   let box = $("#ytdual-box");
   if (box) return box;
-  box = document.createElement("div");
-  box.id = "ytdual-box";
-  box.innerHTML = `<div id="ytdual-orig"></div><div id="ytdual-trans"></div>`;
+  box = make("div", { id: "ytdual-box" }, [
+    make("div", { id: "ytdual-orig" }),
+    make("div", { id: "ytdual-trans" }),
+  ]);
 
   box.addEventListener("click", (e) => {
     const w = e.target.closest(".ytdual-w");
@@ -748,9 +778,14 @@ async function start() {
       cap = await fetchSegments(track)
         .catch((e) => (log("timedtext 실패", e.message), { segments: [], reason: "http-error" }));
       if (cap.reason !== "ok") {
-        log(`timedtext 실패(${cap.reason}) → 스크립트 패널에서 수집`);
-        panel = await scrapeTranscriptPanel()
-          .catch((e) => (log("패널 수집 실패", e.message), { segments: [], reason: "no-panel" }));
+        if (panelTrack(player) !== track) {
+          log(`timedtext 실패(${cap.reason}) → 패널은 다른 트랙이라 건너뜀`);
+          panel = { segments: [], reason: "panel-other-track" };
+        } else {
+          log(`timedtext 실패(${cap.reason}) → 스크립트 패널에서 수집`);
+          panel = await scrapeTranscriptPanel()
+            .catch((e) => (log("패널 수집 실패", e.message), { segments: [], reason: "no-panel" }));
+        }
       }
     }
 
@@ -917,15 +952,16 @@ document.addEventListener("keydown", (e) => {
 
 function addButton() {
   if ($("#ytdual-bar")) return;
-  const bar = document.createElement("div");
-  bar.id = "ytdual-bar";
-  bar.innerHTML = `
-    <button id="ytdual-btn-toggle" title="이중 자막 켜기/끄기 (Alt+Y)">자막</button>
-    <button id="ytdual-btn-opts" title="설정">⚙</button>`;
-  bar.querySelector("#ytdual-btn-toggle").addEventListener("click", toggle);
-  bar.querySelector("#ytdual-btn-opts").addEventListener("click", () => {
-    browser.runtime.sendMessage({ type: "ytdual-open-options" });
-  });
+  const bar = make("div", { id: "ytdual-bar" }, [
+    make("button", {
+      id: "ytdual-btn-toggle", title: "이중 자막 켜기/끄기 (Alt+Y)", text: "자막",
+      on: { click: toggle },
+    }),
+    make("button", {
+      id: "ytdual-btn-opts", title: "설정", text: "⚙",
+      on: { click: () => browser.runtime.sendMessage({ type: "ytdual-open-options" }) },
+    }),
+  ]);
   document.body.appendChild(bar);
   syncBar();
 }
