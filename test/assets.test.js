@@ -85,6 +85,7 @@ test("워커 엔드포인트가 manifest 의 host_permissions 안에 있다", ()
   );
 });
 
+// TODO: 여기에 브리지 정합성 검사 3개를 추가한다.
 const backgroundJs = read("background.js");
 
 test("★ content.js 는 워커를 직접 부르지 않는다 — background 를 거친다", () => {

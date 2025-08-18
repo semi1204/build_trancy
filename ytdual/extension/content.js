@@ -75,9 +75,6 @@ function sliceBalancedJSON(src, openIdx) {
   return null;
 }
 
-function readPlayerResponseFromDOM() {
-  throw new Error("not implemented");
-}
 
 async function fetchPlayerResponse(videoId) {
   const res = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
@@ -181,16 +178,34 @@ function panelTrack(player) {
   return Number.isInteger(i) ? (tracks[i] ?? null) : tracks[0];
 }
 
-async function fetchSegments(track) {
+const PAGE_REQ = "ytdual-get-page-data";
+const PAGE_RES = "ytdual-page-data";
+
+const PAGE_DATA_TIMEOUT_MS = 3000;
+
+async function requestPageData() {
+  // TODO: PAGE_RES 를 한 번만 듣는 리스너를 달고 PAGE_REQ 를 dispatch 한다.
+  throw new Error("not implemented");
+}
+
+function runtimeUrlFor(track, rawTracks) {
+  // TODO: vssId 가 양쪽에 다 있으면 그것으로 대조한다(가장 강한 근거).
+  throw new Error("not implemented");
+}
+
+async function fetchSegments(track, runtimeUrl = null) {
   let res;
   try {
+    // TODO: runtimeUrl ?? track.baseUrl 로 고른다. 런타임 URL 에는 pot 이
     const url = new URL(track.baseUrl);
     url.searchParams.set("fmt", "json3");
+    // TODO: c=WEB 을 붙인다. asbplayer PR #978 이 "POT-gated timedtext 요청에
     res = await fetch(url.toString(), { credentials: "include" });
   } catch (e) {
     return { segments: [], reason: "http-error" };
   }
   if (!res.ok) return { segments: [], reason: "http-error" };
+  // TODO: 이 함수의 return 5곳 전부에 via 를 실는다
   const body = await res.text();
   if (!body.trim()) return { segments: [], reason: "empty-body" };
   try {
@@ -258,6 +273,7 @@ function chooseSource(player, cap, panel) {
   if (panel.reason === "ok") return { kind: "captions", segments: panel.segments, reason: "panel" };
   if (!tracks.length) return { kind: "asr", reason: "no-track" };
 
+  // TODO: 아래 두 실패 문구를 cap.via 로 가른다. 지금 문구는 "유튜브가
   if (panel.reason === "panel-other-track") {
     return {
       kind: "fail",
@@ -368,12 +384,15 @@ async function appendAsrLines(segments) {
   segments = normalizeSegments(segments, null);   // 전사분도 같은 규칙을 통과시킨다
   let lines;
   try {
-    lines = await requestTranslation(`${state.videoId}#asr`, cfg.prefer || "auto", segments, {
+    ({ lines } = await requestTranslation(`${state.videoId}#asr`, cfg.prefer || "auto", segments, {
       before: state.lines.slice(-8).map((l) => l.orig),   // 직전 자막을 문맥으로
-    });
+    }));
+    lines = lines.map((l) => ({ ...l, translated: true }));
   } catch (e) {
     log("전사분 번역 실패, 원문만 표시", e.message);
-    lines = segments.map((s) => ({ start: s.start, end: s.end, orig: s.text, trans: "" }));
+    lines = segments.map((s) => ({
+      start: s.start, end: s.end, orig: s.text, trans: "", translated: false,
+    }));
   }
   state.lines = state.lines.concat(lines).sort((a, b) => a.start - b.start);
   state.idx = -2;                          // 다음 render 에서 다시 그리게
@@ -764,8 +783,11 @@ async function start() {
 
   try {
     showStatus("자막 트랙 확인 중", true);
-    // TODO: readPlayerResponseFromDOM() 을 먼저 시도하고 null 일 때만
+    // TODO: 여기서 먼저 const page = await requestPageData() 를 부른다.
+    // TODO: page 를 받은 직후 page.videoId !== videoId 면 통째로 버린다.
+    // TODO: player 를 page.player 로 대체하고, 없을 때만
     const player = await fetchPlayerResponse(videoId);
+    // TODO: 이 await 뒤에 if (myGen !== state.gen) return; 을 넣는다 (I24).
     state.perf.tPlayer = performance.now() - state.perf.t0;
     state.title = player?.videoDetails?.title || document.title;
 
@@ -775,8 +797,10 @@ async function start() {
     let panel = { segments: [], reason: "no-panel" };
     if (track) {
       showStatus("자막 불러오는 중", true);
+      // TODO: runtimeUrlFor(track, page?.tracks ?? []) 의 결과를 두 번째
       cap = await fetchSegments(track)
         .catch((e) => (log("timedtext 실패", e.message), { segments: [], reason: "http-error" }));
+      // TODO: 이 await 뒤에도 세대 검사 (I24). 위 TODO 와 같은 이유다.
       if (cap.reason !== "ok") {
         if (panelTrack(player) !== track) {
           log(`timedtext 실패(${cap.reason}) → 패널은 다른 트랙이라 건너뜀`);
@@ -785,6 +809,7 @@ async function start() {
           log(`timedtext 실패(${cap.reason}) → 스크립트 패널에서 수집`);
           panel = await scrapeTranscriptPanel()
             .catch((e) => (log("패널 수집 실패", e.message), { segments: [], reason: "no-panel" }));
+          // TODO: 이 await 뒤에도 세대 검사 (I24). 패널 수집은 최대 10초를
         }
       }
     }
