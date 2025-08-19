@@ -181,40 +181,61 @@ function panelTrack(player) {
 const PAGE_REQ = "ytdual-get-page-data";
 const PAGE_RES = "ytdual-page-data";
 
-const PAGE_DATA_TIMEOUT_MS = 3000;
+const PAGE_DATA_TIMEOUT_MS = 5000;
 
 async function requestPageData() {
-  // TODO: PAGE_RES 를 한 번만 듣는 리스너를 달고 PAGE_REQ 를 dispatch 한다.
-  throw new Error("not implemented");
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (v) => {
+      if (settled) return;                    // 응답과 타임아웃이 겹칠 수 있다
+      settled = true;
+      clearTimeout(timer);
+      document.removeEventListener(PAGE_RES, onRes);
+      resolve(v);
+    };
+    const onRes = (e) => { try { finish(JSON.parse(e.detail)); } catch { finish(null); } };
+    const timer = setTimeout(() => finish(null), PAGE_DATA_TIMEOUT_MS);   // I26
+    document.addEventListener(PAGE_RES, onRes);
+    document.dispatchEvent(new CustomEvent(PAGE_REQ));
+  });
 }
 
 function runtimeUrlFor(track, rawTracks) {
-  // TODO: vssId 가 양쪽에 다 있으면 그것으로 대조한다(가장 강한 근거).
-  throw new Error("not implemented");
+  if (!track || !Array.isArray(rawTracks)) return null;
+  const pool = rawTracks.filter((t) => t && t.url && t.hasPot);
+  if (!pool.length) return null;
+
+  if (track.vssId) {
+    const m = pool.filter((t) => t.vssId === track.vssId);
+    if (m.length) return m.length === 1 ? m[0].url : null;      // I27
+  }
+
+  const isAsr = (x) => x.kind === "asr" || String(x.vssId || "").startsWith("a.");
+  const m = pool.filter((t) => sameLang(t.languageCode, track.languageCode) && isAsr(t) === isAsr(track));
+  return m.length === 1 ? m[0].url : null;                       // I27
 }
 
-async function fetchSegments(track, runtimeUrl = null) {
+async function fetchSegments(track, runtimeUrl = null, client = "WEB") {
+  const via = runtimeUrl ? "runtime" : "static";               // I25
   let res;
   try {
-    // TODO: runtimeUrl ?? track.baseUrl 로 고른다. 런타임 URL 에는 pot 이
-    const url = new URL(track.baseUrl);
+    const url = new URL(runtimeUrl || track.baseUrl);
     url.searchParams.set("fmt", "json3");
-    // TODO: c=WEB 을 붙인다. asbplayer PR #978 이 "POT-gated timedtext 요청에
+    url.searchParams.set("c", client || "WEB");                // I30
     res = await fetch(url.toString(), { credentials: "include" });
   } catch (e) {
-    return { segments: [], reason: "http-error" };
+    return { segments: [], reason: "http-error", via };
   }
-  if (!res.ok) return { segments: [], reason: "http-error" };
-  // TODO: 이 함수의 return 5곳 전부에 via 를 실는다
+  if (!res.ok) return { segments: [], reason: "http-error", via };
   const body = await res.text();
-  if (!body.trim()) return { segments: [], reason: "empty-body" };
+  if (!body.trim()) return { segments: [], reason: "empty-body", via };
   try {
     const segments = parseJson3Segments(JSON.parse(body));
     return segments.length
-      ? { segments, reason: "ok" }
-      : { segments: [], reason: "empty-body" };
+      ? { segments, reason: "ok", via }
+      : { segments: [], reason: "empty-body", via };
   } catch {
-    return { segments: [], reason: "parse-error" };
+    return { segments: [], reason: "parse-error", via };
   }
 }
 
@@ -273,7 +294,12 @@ function chooseSource(player, cap, panel) {
   if (panel.reason === "ok") return { kind: "captions", segments: panel.segments, reason: "panel" };
   if (!tracks.length) return { kind: "asr", reason: "no-track" };
 
-  // TODO: 아래 두 실패 문구를 cap.via 로 가른다. 지금 문구는 "유튜브가
+  if (cap.via === "static" && cap.reason === "empty-body") {
+    return {
+      kind: "fail",
+      reason: "자막 주소를 준비하지 못했습니다. 영상을 재생한 뒤 자막 버튼을 다시 눌러 주세요",
+    };
+  }
   if (panel.reason === "panel-other-track") {
     return {
       kind: "fail",
@@ -283,7 +309,8 @@ function chooseSource(player, cap, panel) {
   }
   return {
     kind: "fail",
-    reason: `자막 트랙은 있는데 수집에 실패했습니다 (timedtext: ${cap.reason}, 패널: ${panel.reason})`,
+    reason: `자막 트랙은 있는데 수집에 실패했습니다 (timedtext: ${cap.reason}` +
+      `${cap.via ? "/" + cap.via : ""}, 패널: ${panel.reason})`,
   };
 }
 
@@ -783,11 +810,13 @@ async function start() {
 
   try {
     showStatus("자막 트랙 확인 중", true);
-    // TODO: 여기서 먼저 const page = await requestPageData() 를 부른다.
-    // TODO: page 를 받은 직후 page.videoId !== videoId 면 통째로 버린다.
-    // TODO: player 를 page.player 로 대체하고, 없을 때만
-    const player = await fetchPlayerResponse(videoId);
-    // TODO: 이 await 뒤에 if (myGen !== state.gen) return; 을 넣는다 (I24).
+    const page = await requestPageData();
+    if (myGen !== state.gen) return;                            // I24
+    const pageOk = !!page && page.videoId === videoId;
+    if (page && !pageOk) log("페이지 자료가 다른 영상의 것이라 버림", page.videoId);
+
+    const player = (pageOk && page.player) || await fetchPlayerResponse(videoId);
+    if (myGen !== state.gen) return;                            // I24
     state.perf.tPlayer = performance.now() - state.perf.t0;
     state.title = player?.videoDetails?.title || document.title;
 
@@ -797,10 +826,13 @@ async function start() {
     let panel = { segments: [], reason: "no-panel" };
     if (track) {
       showStatus("자막 불러오는 중", true);
-      // TODO: runtimeUrlFor(track, page?.tracks ?? []) 의 결과를 두 번째
-      cap = await fetchSegments(track)
-        .catch((e) => (log("timedtext 실패", e.message), { segments: [], reason: "http-error" }));
-      // TODO: 이 await 뒤에도 세대 검사 (I24). 위 TODO 와 같은 이유다.
+      const rurl = pageOk ? runtimeUrlFor(track, page.tracks || []) : null;
+      log(`트랙 ${track.vssId || track.languageCode} → ` +
+        (rurl ? "런타임 URL(pot)" : `정적 baseUrl (페이지 세계: ${page ? page.reason : "무응답"})`));
+      cap = await fetchSegments(track, rurl, pageOk ? page.client : "WEB")
+        .catch((e) => (log("timedtext 실패", e.message),
+          { segments: [], reason: "http-error", via: rurl ? "runtime" : "static" }));
+      if (myGen !== state.gen) return;                          // I24
       if (cap.reason !== "ok") {
         if (panelTrack(player) !== track) {
           log(`timedtext 실패(${cap.reason}) → 패널은 다른 트랙이라 건너뜀`);
@@ -809,7 +841,7 @@ async function start() {
           log(`timedtext 실패(${cap.reason}) → 스크립트 패널에서 수집`);
           panel = await scrapeTranscriptPanel()
             .catch((e) => (log("패널 수집 실패", e.message), { segments: [], reason: "no-panel" }));
-          // TODO: 이 await 뒤에도 세대 검사 (I24). 패널 수집은 최대 10초를
+          if (myGen !== state.gen) return;                      // I24
         }
       }
     }

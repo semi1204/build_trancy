@@ -164,3 +164,58 @@ test("유튜브의 defaultCaptionTrackIndex 는 믿지 않는다", () => {
   ], {}, [{ defaultCaptionTrackIndex: 1 }]));
   assert.equal(t.kind, "asr");
 });
+
+const rt = (o) => ({ hasPot: true, ...o });
+
+const RUNTIME_VBMU = [
+  rt({ vssId: ".en-US._5Vp3ULVrJE", languageCode: "en-US", kind: "", url: "u-chat" }),
+  rt({ vssId: "a.en", languageCode: "en", kind: "asr", url: "u-asr" }),
+];
+
+test("★ vssId 로 대조한다 — 인덱스로 하면 순서가 달라 다른 트랙이 온다", () => {
+  const y = withPrefer("ko");
+  const asr = { vssId: "a.en", languageCode: "en", kind: "asr", baseUrl: "b" };
+  assert.equal(y.runtimeUrlFor(asr, RUNTIME_VBMU), "u-asr");
+});
+
+test("★ 채팅 트랙을 고른 경우에도 자기 URL 을 받는다", () => {
+  const y = withPrefer("ko");
+  const chat = { vssId: ".en-US._5Vp3ULVrJE", languageCode: "en-US", trackName: "Twitch Chat", baseUrl: "b" };
+  assert.equal(y.runtimeUrlFor(chat, RUNTIME_VBMU), "u-chat");
+});
+
+test("★ pot 없는 런타임 트랙은 후보가 아니다 (I30)", () => {
+  const y = withPrefer("ko");
+  const noPot = RUNTIME_VBMU.map((t) => ({ ...t, hasPot: false }));
+  assert.equal(y.runtimeUrlFor({ vssId: "a.en", languageCode: "en", kind: "asr" }, noPot), null);
+});
+
+test("★ 대조가 애매하면 null — 강등이 틀린 URL 보다 낫다 (I27)", () => {
+  const y = withPrefer("ko");
+  const t = { vssId: "a.en", languageCode: "en", kind: "asr" };
+  assert.equal(y.runtimeUrlFor(t, []), null, "후보 0개");
+  const dup = [rt({ vssId: "a.en", languageCode: "en", kind: "asr", url: "x" }),
+               rt({ vssId: "a.en", languageCode: "en", kind: "asr", url: "y" })];
+  assert.equal(y.runtimeUrlFor(t, dup), null, "같은 vssId 가 둘이면 우리가 모르는 상황이다");
+});
+
+test("vssId 가 없으면 언어와 ASR 여부로 내려간다", () => {
+  const y = withPrefer("ko");
+  const pool = [rt({ languageCode: "en", kind: "asr", url: "u-asr" }),
+                rt({ languageCode: "en", kind: "", url: "u-manual" })];
+  assert.equal(y.runtimeUrlFor({ languageCode: "en", kind: "asr" }, pool), "u-asr");
+  assert.equal(y.runtimeUrlFor({ languageCode: "en", vssId: ".en" }, pool), "u-manual");
+});
+
+test("지역 변종(en-US)도 같은 언어로 본다", () => {
+  const y = withPrefer("ko");
+  const pool = [rt({ languageCode: "en-US", kind: "", url: "u" })];
+  assert.equal(y.runtimeUrlFor({ languageCode: "en", vssId: ".en" }, pool), "u");
+});
+
+test("입력이 망가져도 죽지 않는다", () => {
+  const y = withPrefer("ko");
+  assert.equal(y.runtimeUrlFor(null, RUNTIME_VBMU), null);
+  assert.equal(y.runtimeUrlFor({ vssId: "a.en" }, null), null);
+  assert.equal(y.runtimeUrlFor({ vssId: "a.en" }, [null, {}]), null);
+});
