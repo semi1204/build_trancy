@@ -180,23 +180,33 @@ function panelTrack(player) {
 
 const PAGE_REQ = "ytdual-get-page-data";
 const PAGE_RES = "ytdual-page-data";
+const PAGE_CANCEL = "ytdual-cancel-page-data";
 
 const PAGE_DATA_TIMEOUT_MS = 5000;
 
-async function requestPageData() {
+async function requestPageData(signal) {
+  const requestId = crypto.randomUUID();
+  const responseEvent = `${PAGE_RES}:${requestId}`;
   return new Promise((resolve) => {
     let settled = false;
     const finish = (v) => {
-      if (settled) return;                    // 응답과 타임아웃이 겹칠 수 있다
+      if (settled) return;                    // 응답·중단·타임아웃이 겹칠 수 있다
       settled = true;
       clearTimeout(timer);
-      document.removeEventListener(PAGE_RES, onRes);
+      document.removeEventListener(responseEvent, onRes);
+      signal?.removeEventListener("abort", onAbort);
       resolve(v);
     };
     const onRes = (e) => { try { finish(JSON.parse(e.detail)); } catch { finish(null); } };
-    const timer = setTimeout(() => finish(null), PAGE_DATA_TIMEOUT_MS);   // I26
-    document.addEventListener(PAGE_RES, onRes);
-    document.dispatchEvent(new CustomEvent(PAGE_REQ));
+    const cancelPage = () => {
+      document.dispatchEvent(new CustomEvent(PAGE_CANCEL, { detail: requestId }));
+    };
+    const onAbort = () => { cancelPage(); finish(null); };
+    const timer = setTimeout(() => { cancelPage(); finish(null); }, PAGE_DATA_TIMEOUT_MS);   // I26
+    document.addEventListener(responseEvent, onRes);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) { finish(null); return; }
+    document.dispatchEvent(new CustomEvent(PAGE_REQ, { detail: requestId }));
   });
 }
 
@@ -810,7 +820,7 @@ async function start() {
 
   try {
     showStatus("자막 트랙 확인 중", true);
-    const page = await requestPageData();
+    const page = await requestPageData(sig);
     if (myGen !== state.gen) return;                            // I24
     const pageOk = !!page && page.videoId === videoId;
     if (page && !pageOk) log("페이지 자료가 다른 영상의 것이라 버림", page.videoId);

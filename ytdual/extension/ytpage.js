@@ -3,6 +3,7 @@
 
 const YTDUAL_PAGE_REQ = "ytdual-get-page-data";
 const YTDUAL_PAGE_RES = "ytdual-page-data";
+const YTDUAL_PAGE_CANCEL = "ytdual-cancel-page-data";
 
 const PAGE_POLL_MS = 4000;
 const POLL_STEP_MS = 50;
@@ -17,11 +18,12 @@ function readPlayerResponse(videoId) {
   return p?.videoDetails?.videoId === videoId ? p : null;    // I28
 }
 
-async function runtimeTracks(videoId) {
+async function runtimeTracks(videoId, signal) {
   const deadline = Date.now() + PAGE_POLL_MS;
   let seen = [];                 // I29: pot 이 없어도 본 것은 그대로 실어 보낸다
   let why = "no-player";
   for (;;) {
+    if (signal?.aborted) return { tracks: [], reason: "cancelled" };
     if (inferVideoId() !== videoId) return { tracks: [], reason: "video-changed" };
 
     const p = document.querySelector("#movie_player");
@@ -50,12 +52,14 @@ async function runtimeTracks(videoId) {
   }
 }
 
-async function collectPageData() {
+async function collectPageData(signal) {
   const videoId = inferVideoId();
   const blank = { videoId: videoId || "", title: "", tracks: [], player: null, client: "" };
   if (!videoId) return { ...blank, reason: "no-player" };
+  if (signal?.aborted) return { ...blank, reason: "cancelled" };
 
-  const { tracks, reason } = await runtimeTracks(videoId);
+  const { tracks, reason } = await runtimeTracks(videoId, signal);
+  if (signal?.aborted) return { ...blank, reason: "cancelled" };
   if (inferVideoId() !== videoId) return { ...blank, reason: "video-changed" };
 
   const player = readPlayerResponse(videoId);
@@ -70,15 +74,26 @@ async function collectPageData() {
 }
 
 function installBridge() {
-  document.addEventListener(YTDUAL_PAGE_REQ, () => {
-    collectPageData()
+  const pending = new Map();
+  document.addEventListener(YTDUAL_PAGE_CANCEL, (event) => {
+    if (typeof event.detail === "string") pending.get(event.detail)?.abort();
+  });
+  document.addEventListener(YTDUAL_PAGE_REQ, (event) => {
+    const requestId = typeof event.detail === "string" ? event.detail : "";
+    if (!requestId || pending.has(requestId)) return;
+    const ctl = new AbortController();
+    pending.set(requestId, ctl);
+    collectPageData(ctl.signal)
       .catch((e) => ({
         videoId: "", title: "", tracks: [], player: null, client: "",
         reason: "no-player", error: String((e && e.message) || e),
       }))
       .then((data) => {
-        document.dispatchEvent(new CustomEvent(YTDUAL_PAGE_RES, { detail: JSON.stringify(data) }));
-      });
+        if (ctl.signal.aborted) return;
+        const responseEvent = `${YTDUAL_PAGE_RES}:${requestId}`;
+        document.dispatchEvent(new CustomEvent(responseEvent, { detail: JSON.stringify(data) }));
+      })
+      .finally(() => pending.delete(requestId));
   });
 }
 
