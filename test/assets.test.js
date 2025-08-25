@@ -85,6 +85,77 @@ test("워커 엔드포인트가 manifest 의 host_permissions 안에 있다", ()
   );
 });
 
+const ytpageJs = read("ytpage.js");
+
+test("★ 두 세계가 같은 채널 이름을 쓴다", () => {
+  const val = (src, name) => {
+    const i = src.indexOf(name + " = ");
+    return i < 0 ? null : src.slice(i).match(/"([^"]+)"/)?.[1];
+  };
+  const req = val(ytpageJs, "YTDUAL_PAGE_REQ");
+  const res = val(ytpageJs, "YTDUAL_PAGE_RES");
+  const cancel = val(ytpageJs, "YTDUAL_PAGE_CANCEL");
+  assert.ok(req && res && cancel, "ytpage.js 에서 채널 상수를 못 찾았다");
+  assert.equal(val(contentJs, "PAGE_REQ"), req, "요청 채널 이름이 두 파일에서 다르다");
+  assert.equal(val(contentJs, "PAGE_RES"), res, "응답 채널 이름이 두 파일에서 다르다");
+  assert.equal(val(contentJs, "PAGE_CANCEL"), cancel, "취소 채널 이름이 두 파일에서 다르다");
+});
+
+test("★ I26 — 호출자의 상한이 페이지 세계의 상한보다 크다", () => {
+  const num = (src, name) => {
+    const i = src.indexOf(name + " = ");
+    return i < 0 ? NaN : Number(src.slice(i).match(/(\d+)/)?.[1]);
+  };
+  const client = num(contentJs, "PAGE_DATA_TIMEOUT_MS");
+  const page = num(ytpageJs, "PAGE_POLL_MS");
+  assert.ok(client > 0 && page > 0, "상한 상수를 못 찾았다");
+  assert.ok(client > page,
+    `클라 상한(${client})이 페이지 세계 상한(${page}) 이하다 — 호출자가 먼저 포기해 ` +
+    "조용히 정적 URL 로 강등되고, 자막이 있는 영상이 실패로 표시된다");
+});
+
+test("★ manifest 가 ytpage.js 를 MAIN 세계에 올린다", () => {
+  const cs = (manifest.content_scripts ?? []).find((c) => (c.js ?? []).includes("ytpage.js"));
+  assert.ok(cs, "manifest 에 ytpage.js 가 없다 — 브리지가 아예 안 뜬다");
+  assert.equal(cs.world, "MAIN",
+    "격리 세계로 올라가면 #movie_player.getAudioTrack() 이 undefined 라 파일 전체가 무의미하다");
+  assert.equal(cs.run_at, "document_start", "플레이어보다 먼저 리스너가 붙어 있어야 한다");
+});
+
+test("world:MAIN 을 지원하는 Firefox 버전을 요구한다", () => {
+  const v = parseFloat(manifest.browser_specific_settings?.gecko?.strict_min_version ?? "0");
+  assert.ok(v >= 128, `strict_min_version=${v} — world:"MAIN" 은 128 부터다`);
+});
+
+const stripComments = (src) =>
+  src.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[^:])\/\/.*$/gm, "$1");
+
+test("★ I7 — 페이지 세계 수집도 현재 세대의 중단 신호로 끊는다", () => {
+  const code = stripComments(contentJs);
+  const startAt = code.indexOf("async function start");
+  const stopAt = code.indexOf("function stop(", startAt);
+  const start = code.slice(startAt, stopAt);
+  const stop = code.slice(stopAt, code.indexOf("function toggle", stopAt));
+  assert.match(start, /requestPageData\(sig\)/, "페이지 요청에 현재 세대의 signal 을 넘기지 않는다");
+  assert.match(stop, /state\.abort\?\.abort\(\)/, "stop 이 현재 세대를 abort 하지 않는다");
+});
+
+test("★ I29 — 페이지 세계는 트랙을 고르지 않는다", () => {
+  const code = stripComments(ytpageJs);
+  for (const bad of ["pickTrack", "panelTrack", "chooseSource", ".sort(", "score"]) {
+    assert.ok(!code.includes(bad),
+      `ytpage.js 실행 코드에 ${bad} 가 있다 — 판단은 content.js 에만 있어야 한다 (I29)`);
+  }
+});
+
+test("★ I30 — timedtext 요청은 pot(런타임 URL)과 c 를 함께 갖춘다", () => {
+  const fn = contentJs.slice(contentJs.indexOf("async function fetchSegments"));
+  const body = fn.slice(0, fn.indexOf("\n}"));
+  assert.match(body, /runtimeUrl \|\| track\.baseUrl/, "런타임 URL 을 우선하지 않는다");
+  assert.match(body, /searchParams\.set\("c"/,
+    "c 파라미터가 없다 — pot 이 있어도 200 + 빈 본문이 온다 [실측 20조합]");
+});
+
 const backgroundJs = read("background.js");
 
 test("★ content.js 는 워커를 직접 부르지 않는다 — background 를 거친다", () => {

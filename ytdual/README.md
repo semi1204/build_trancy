@@ -74,7 +74,7 @@ wrangler login
 # 캐시 + 카드 큐용 KV 생성 → 출력된 id를 wrangler.toml 에 붙여넣기
 wrangler kv namespace create SUBS
 
-# OpenAI 키 등록 (GPT-4o mini 사용)
+# OpenAI 키 등록
 wrangler secret put OPENAI_API_KEY
 
 wrangler deploy
@@ -123,7 +123,7 @@ AnkiConnect가 연결되지 않으면 Anki → 도구 → 부가기능 → AnkiC
 
 ## 비용
 
-번역만 유료입니다. GPT-4o mini 기준 1시간 영상에 약 40원,
+번역만 유료이며 사용 모델에 따라 비용이 달라집니다. 지연과 비용 기준으로는
 캐시가 히트하면 0원입니다. 같은 영상을 다시 보거나 다른 기기에서 봐도 재사용됩니다.
 
 Cloudflare 무료 티어는 하루 요청 10만 건이라 개인용으로는 넘칠 일이 없습니다.
@@ -136,7 +136,7 @@ Cloudflare 무료 티어는 하루 요청 10만 건이라 개인용으로는 넘
   → captionTracks 추출
   → json3 자막 수신
   → 세그먼트 ─────────POST────────→  KV 캐시 확인
-                                     → miss면 LLM로 재분할·번역
+                                     → miss면 LLM으로 재분할·번역
                   ←──────JSON──────   → KV 저장
   <video> 위 오버레이
 

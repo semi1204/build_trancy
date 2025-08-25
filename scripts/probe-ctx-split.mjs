@@ -13,7 +13,7 @@ const E = await (async () => {
   return o;
 })();
 const LLM = E.LLM_URL || "https://api.openai.com/v1/chat/completions";
-const JUDGE_MODEL = process.env.JUDGE_MODEL || "gpt-4.1";
+const JUDGE_MODEL = process.env.JUDGE_MODEL || "gpt-4o-mini";
 const CHUNK = 12, CTX = 8, POSITIONS = 5;
 const runId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
 

@@ -16,7 +16,7 @@ const E = await (async () => {
   return o;
 })();
 const LLM = E.LLM_URL || "https://api.openai.com/v1/chat/completions";
-const JUDGE_MODEL = process.env.JUDGE_MODEL || "gpt-4.1";
+const JUDGE_MODEL = process.env.JUDGE_MODEL || "gpt-4o-mini";
 
 const MERGE_SYSTEM = (target, n) => `You translate caption fragments into natural ${target}.
 

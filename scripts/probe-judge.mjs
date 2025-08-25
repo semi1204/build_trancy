@@ -12,7 +12,7 @@ const E = await (async () => {
   return o;
 })();
 const LLM = E.LLM_URL || "https://api.openai.com/v1/chat/completions";
-const JUDGE_MODEL = process.env.JUDGE_MODEL || "gpt-4.1";
+const JUDGE_MODEL = process.env.JUDGE_MODEL || "gpt-4o-mini";
 const LOW = 0, HIGH = 8;    // 비교할 두 문맥 조건
 
 const JUDGE_SYSTEM = `You compare two Korean subtitle translations of the same source line.

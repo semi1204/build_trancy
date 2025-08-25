@@ -75,9 +75,6 @@ function sliceBalancedJSON(src, openIdx) {
   return null;
 }
 
-function readPlayerResponseFromDOM() {
-  throw new Error("not implemented");
-}
 
 async function fetchPlayerResponse(videoId) {
   const res = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
@@ -181,25 +178,74 @@ function panelTrack(player) {
   return Number.isInteger(i) ? (tracks[i] ?? null) : tracks[0];
 }
 
-async function fetchSegments(track) {
+const PAGE_REQ = "ytdual-get-page-data";
+const PAGE_RES = "ytdual-page-data";
+const PAGE_CANCEL = "ytdual-cancel-page-data";
+
+const PAGE_DATA_TIMEOUT_MS = 5000;
+
+async function requestPageData(signal) {
+  const requestId = crypto.randomUUID();
+  const responseEvent = `${PAGE_RES}:${requestId}`;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (v) => {
+      if (settled) return;                    // 응답·중단·타임아웃이 겹칠 수 있다
+      settled = true;
+      clearTimeout(timer);
+      document.removeEventListener(responseEvent, onRes);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(v);
+    };
+    const onRes = (e) => { try { finish(JSON.parse(e.detail)); } catch { finish(null); } };
+    const cancelPage = () => {
+      document.dispatchEvent(new CustomEvent(PAGE_CANCEL, { detail: requestId }));
+    };
+    const onAbort = () => { cancelPage(); finish(null); };
+    const timer = setTimeout(() => { cancelPage(); finish(null); }, PAGE_DATA_TIMEOUT_MS);   // I26
+    document.addEventListener(responseEvent, onRes);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) { finish(null); return; }
+    document.dispatchEvent(new CustomEvent(PAGE_REQ, { detail: requestId }));
+  });
+}
+
+function runtimeUrlFor(track, rawTracks) {
+  if (!track || !Array.isArray(rawTracks)) return null;
+  const pool = rawTracks.filter((t) => t && t.url && t.hasPot);
+  if (!pool.length) return null;
+
+  if (track.vssId) {
+    const m = pool.filter((t) => t.vssId === track.vssId);
+    if (m.length) return m.length === 1 ? m[0].url : null;      // I27
+  }
+
+  const isAsr = (x) => x.kind === "asr" || String(x.vssId || "").startsWith("a.");
+  const m = pool.filter((t) => sameLang(t.languageCode, track.languageCode) && isAsr(t) === isAsr(track));
+  return m.length === 1 ? m[0].url : null;                       // I27
+}
+
+async function fetchSegments(track, runtimeUrl = null, client = "WEB") {
+  const via = runtimeUrl ? "runtime" : "static";               // I25
   let res;
   try {
-    const url = new URL(track.baseUrl);
+    const url = new URL(runtimeUrl || track.baseUrl);
     url.searchParams.set("fmt", "json3");
+    url.searchParams.set("c", client || "WEB");                // I30
     res = await fetch(url.toString(), { credentials: "include" });
   } catch (e) {
-    return { segments: [], reason: "http-error" };
+    return { segments: [], reason: "http-error", via };
   }
-  if (!res.ok) return { segments: [], reason: "http-error" };
+  if (!res.ok) return { segments: [], reason: "http-error", via };
   const body = await res.text();
-  if (!body.trim()) return { segments: [], reason: "empty-body" };
+  if (!body.trim()) return { segments: [], reason: "empty-body", via };
   try {
     const segments = parseJson3Segments(JSON.parse(body));
     return segments.length
-      ? { segments, reason: "ok" }
-      : { segments: [], reason: "empty-body" };
+      ? { segments, reason: "ok", via }
+      : { segments: [], reason: "empty-body", via };
   } catch {
-    return { segments: [], reason: "parse-error" };
+    return { segments: [], reason: "parse-error", via };
   }
 }
 
@@ -258,6 +304,12 @@ function chooseSource(player, cap, panel) {
   if (panel.reason === "ok") return { kind: "captions", segments: panel.segments, reason: "panel" };
   if (!tracks.length) return { kind: "asr", reason: "no-track" };
 
+  if (cap.via === "static" && cap.reason === "empty-body") {
+    return {
+      kind: "fail",
+      reason: "자막 주소를 준비하지 못했습니다. 영상을 재생한 뒤 자막 버튼을 다시 눌러 주세요",
+    };
+  }
   if (panel.reason === "panel-other-track") {
     return {
       kind: "fail",
@@ -267,7 +319,8 @@ function chooseSource(player, cap, panel) {
   }
   return {
     kind: "fail",
-    reason: `자막 트랙은 있는데 수집에 실패했습니다 (timedtext: ${cap.reason}, 패널: ${panel.reason})`,
+    reason: `자막 트랙은 있는데 수집에 실패했습니다 (timedtext: ${cap.reason}` +
+      `${cap.via ? "/" + cap.via : ""}, 패널: ${panel.reason})`,
   };
 }
 
@@ -368,12 +421,15 @@ async function appendAsrLines(segments) {
   segments = normalizeSegments(segments, null);   // 전사분도 같은 규칙을 통과시킨다
   let lines;
   try {
-    lines = await requestTranslation(`${state.videoId}#asr`, cfg.prefer || "auto", segments, {
+    ({ lines } = await requestTranslation(`${state.videoId}#asr`, cfg.prefer || "auto", segments, {
       before: state.lines.slice(-8).map((l) => l.orig),   // 직전 자막을 문맥으로
-    });
+    }));
+    lines = lines.map((l) => ({ ...l, translated: true }));
   } catch (e) {
     log("전사분 번역 실패, 원문만 표시", e.message);
-    lines = segments.map((s) => ({ start: s.start, end: s.end, orig: s.text, trans: "" }));
+    lines = segments.map((s) => ({
+      start: s.start, end: s.end, orig: s.text, trans: "", translated: false,
+    }));
   }
   state.lines = state.lines.concat(lines).sort((a, b) => a.start - b.start);
   state.idx = -2;                          // 다음 render 에서 다시 그리게
@@ -764,8 +820,13 @@ async function start() {
 
   try {
     showStatus("자막 트랙 확인 중", true);
-    // TODO: readPlayerResponseFromDOM() 을 먼저 시도하고 null 일 때만
-    const player = await fetchPlayerResponse(videoId);
+    const page = await requestPageData(sig);
+    if (myGen !== state.gen) return;                            // I24
+    const pageOk = !!page && page.videoId === videoId;
+    if (page && !pageOk) log("페이지 자료가 다른 영상의 것이라 버림", page.videoId);
+
+    const player = (pageOk && page.player) || await fetchPlayerResponse(videoId);
+    if (myGen !== state.gen) return;                            // I24
     state.perf.tPlayer = performance.now() - state.perf.t0;
     state.title = player?.videoDetails?.title || document.title;
 
@@ -775,8 +836,13 @@ async function start() {
     let panel = { segments: [], reason: "no-panel" };
     if (track) {
       showStatus("자막 불러오는 중", true);
-      cap = await fetchSegments(track)
-        .catch((e) => (log("timedtext 실패", e.message), { segments: [], reason: "http-error" }));
+      const rurl = pageOk ? runtimeUrlFor(track, page.tracks || []) : null;
+      log(`트랙 ${track.vssId || track.languageCode} → ` +
+        (rurl ? "런타임 URL(pot)" : `정적 baseUrl (페이지 세계: ${page ? page.reason : "무응답"})`));
+      cap = await fetchSegments(track, rurl, pageOk ? page.client : "WEB")
+        .catch((e) => (log("timedtext 실패", e.message),
+          { segments: [], reason: "http-error", via: rurl ? "runtime" : "static" }));
+      if (myGen !== state.gen) return;                          // I24
       if (cap.reason !== "ok") {
         if (panelTrack(player) !== track) {
           log(`timedtext 실패(${cap.reason}) → 패널은 다른 트랙이라 건너뜀`);
@@ -785,6 +851,7 @@ async function start() {
           log(`timedtext 실패(${cap.reason}) → 스크립트 패널에서 수집`);
           panel = await scrapeTranscriptPanel()
             .catch((e) => (log("패널 수집 실패", e.message), { segments: [], reason: "no-panel" }));
+          if (myGen !== state.gen) return;                      // I24
         }
       }
     }

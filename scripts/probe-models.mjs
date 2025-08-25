@@ -16,7 +16,7 @@ const E = await (async () => {
 const LLM = E.LLM_URL || "https://api.openai.com/v1/chat/completions";
 
 const MODELS = process.argv.slice(2).length ? process.argv.slice(2) : [
-  "gpt-4.1-mini", "gpt-4.1", "gpt-4.1", "gpt-4o-mini", "gpt-4o",
+  "gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1",
 ];
 const TRIALS = 2;
 

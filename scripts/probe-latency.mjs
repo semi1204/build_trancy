@@ -16,7 +16,7 @@ async function env() {
 
 const E = await env();
 const LLM = E.LLM_URL || "https://api.openai.com/v1/chat/completions";
-const MODEL = "gpt-4.1-mini";
+const MODEL = process.env.MODEL || "gpt-4.1-mini";
 
 const seg = (n, tag) => Array.from({ length: n }, (_, i) => ({
   start: i * 3, end: i * 3 + 2.8,
